@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(ps1_mmce_consumer LANGUAGES C)
+find_package(ps1-mmce 1.0 CONFIG REQUIRED)
+add_executable(consumer main.c)
+target_link_libraries(consumer PRIVATE PSX::Card PSX::MMCE)

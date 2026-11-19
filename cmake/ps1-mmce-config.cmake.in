@@ -1,0 +1,3 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/ps1-mmce-targets.cmake")
+check_required_components(ps1-mmce)

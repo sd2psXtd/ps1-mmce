@@ -1,0 +1,8 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR mipsel)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_C_COMPILER mipsel-linux-gnu-gcc)
+set(CMAKE_ASM_COMPILER mipsel-linux-gnu-gcc)
+set(CMAKE_OBJCOPY mipsel-linux-gnu-objcopy)
+set(CMAKE_C_FLAGS_INIT "-march=mips1 -mabi=32 -EL -msoft-float -mno-abicalls -fno-pic -fno-pie -G0")
+set(CMAKE_ASM_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")

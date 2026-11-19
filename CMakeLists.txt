@@ -1,0 +1,103 @@
+cmake_minimum_required(VERSION 3.20)
+project(ps1_mmce VERSION 1.0.0 LANGUAGES C)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+set(PS1_MMCE_TESTS_DEFAULT OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(PS1_MMCE_TESTS_DEFAULT ON)
+endif()
+option(PS1_MMCE_BUILD_TESTS "Build host protocol and SDK tests" ${PS1_MMCE_TESTS_DEFAULT})
+option(PS1_MMCE_SANITIZERS "Instrument host libraries and tests with ASan/UBSan" OFF)
+option(PS1_MMCE_LTO "Build cross-compiled libraries with link-time optimization" OFF)
+option(PS1_MMCE_BUILD_LOADER "Build a diagnostic-free MMCE variant for MCTest's loader" OFF)
+
+set(MMCE_SOURCES src/mmce/mmce.c src/mmce/mmce_fs.c src/mmce/mcfs.c src/mmce/config.c)
+add_library(psx_util STATIC src/util/time.c src/util/calibration.c)
+add_library(psx_sio STATIC src/sio/sio.c src/sio/transport.c)
+add_library(psx_card STATIC src/card/mc_card.c src/card/mc_directory.c)
+add_library(psx_mmce STATIC ${MMCE_SOURCES})
+target_link_libraries(psx_sio PUBLIC psx_util)
+target_link_libraries(psx_card PUBLIC psx_sio)
+target_link_libraries(psx_mmce PUBLIC psx_sio)
+
+function(sdk_library target name)
+    add_library(PSX::${name} ALIAS ${target})
+    set_target_properties(${target} PROPERTIES EXPORT_NAME ${name})
+    target_compile_features(${target} PUBLIC c_std_11)
+    target_include_directories(${target} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ps1-mmce>)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror
+        -ffunction-sections -fdata-sections)
+    if(CMAKE_CROSSCOMPILING)
+        target_compile_options(${target} PRIVATE -Os -ffreestanding -fno-builtin
+            -fno-stack-protector -fno-strict-aliasing)
+        if(PS1_MMCE_LTO)
+            target_compile_options(${target} PRIVATE -flto)
+            target_link_options(${target} INTERFACE -flto)
+        endif()
+    elseif(PS1_MMCE_SANITIZERS)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} INTERFACE -fsanitize=address,undefined)
+    endif()
+endfunction()
+sdk_library(psx_util Util)
+sdk_library(psx_sio SIO)
+sdk_library(psx_card Card)
+sdk_library(psx_mmce MMCE)
+
+if(PS1_MMCE_BUILD_LOADER)
+    add_library(psx_mmce_loader STATIC ${MMCE_SOURCES})
+    sdk_library(psx_mmce_loader MMCELoader)
+    target_link_libraries(psx_mmce_loader PUBLIC psx_sio)
+    target_compile_definitions(psx_mmce_loader PRIVATE MC_LINK_LOADER)
+endif()
+
+if(PS1_MMCE_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    enable_testing()
+    function(sdk_test name)
+        add_executable(${name} ${ARGN})
+        target_include_directories(${name} PRIVATE src)
+        target_compile_features(${name} PRIVATE c_std_11)
+        target_compile_options(${name} PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -ffunction-sections -fdata-sections)
+        if(APPLE)
+            target_link_options(${name} PRIVATE -Wl,-dead_strip)
+        else()
+            target_link_options(${name} PRIVATE -Wl,--gc-sections)
+        endif()
+        if(PS1_MMCE_SANITIZERS)
+            target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+        endif()
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+    sdk_test(util_test tests/util_test.c src/util/calibration.c)
+    sdk_test(sio_test tests/sio_test.c)
+    sdk_test(mc_directory_test tests/mc_directory_test.c src/card/mc_directory.c)
+    sdk_test(mmce_fs_test tests/mmce_fs_test.c src/mmce/mmce_fs.c)
+    sdk_test(mcfs_test tests/mcfs_test.c src/mmce/mcfs.c src/mmce/mmce_fs.c src/mmce/config.c)
+    sdk_test(mmce_policy_test tests/mmce_policy_test.c src/mmce/mcfs.c src/mmce/config.c)
+    sdk_test(sdk_test tests/sdk_test.c)
+    target_link_libraries(sdk_test PRIVATE PSX::Card PSX::MMCE)
+endif()
+
+install(TARGETS psx_util psx_sio psx_card psx_mmce EXPORT ps1-mmce-targets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+foreach(group util sio card mmce fs)
+    install(DIRECTORY src/${group}/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ps1-mmce/${group}
+        FILES_MATCHING PATTERN "*.h" PATTERN "config.h" EXCLUDE
+        PATTERN "registers.h" EXCLUDE PATTERN "transaction.h" EXCLUDE)
+endforeach()
+install(EXPORT ps1-mmce-targets NAMESPACE PSX:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ps1-mmce)
+configure_package_config_file(cmake/ps1-mmce-config.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/ps1-mmce-config.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ps1-mmce)
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/ps1-mmce-config-version.cmake
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ps1-mmce-config.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/ps1-mmce-config-version.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ps1-mmce)
+install(FILES LICENSE README.md DESTINATION ${CMAKE_INSTALL_DATADIR}/ps1-mmce)
+install(DIRECTORY doc/ DESTINATION ${CMAKE_INSTALL_DATADIR}/ps1-mmce/doc)
