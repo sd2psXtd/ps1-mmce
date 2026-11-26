@@ -15,12 +15,15 @@ static unsigned transfer_start[MMCE_FS_POLL_LIMIT + 2], transfer_length[MMCE_FS_
 static unsigned position, base, begins, ends, waits, baud_calls;
 static uint32_t waited_us;
 static uint16_t last_baud;
-static unsigned block_calls, block_bytes, fail_at;
+static unsigned block_calls, block_bytes, fail_at, noack_at;
+static int select_result;
 static int allow_early_end;
 
 static int select(void* context, unsigned slot) {
     (void)context;
     assert(slot == 1);
+    if (select_result)
+        return select_result;
     assert(transfer_next < transfer_count);
     base = transfer_start[transfer_next];
     segment_start = base + transfer_length[transfer_next];
@@ -37,6 +40,8 @@ static int xfer(void* context, uint8_t tx, uint8_t* rx, int ack) {
     assert(ack == expected_ack[at]);
     *rx = reply[at];
     ++position;
+    if (at == noack_at)
+        return -3; /* byte received, no ACK */
     return at == fail_at ? -2 : 0;
 }
 static void deselect(void* context) {
@@ -98,7 +103,8 @@ static void reset_script(void) {
     last_baud = 0;
     waited_us = 0;
     block_calls = block_bytes = 0;
-    fail_at = (unsigned)-1;
+    fail_at = noack_at = (unsigned)-1;
+    select_result = 0;
     allow_early_end = 0;
     mmce_fs_read_stats_reset();
 }
@@ -817,6 +823,282 @@ static void test_confirmed_write_count(void) {
     }
 }
 
+/* Header with an explicit reserved byte (fast ACK request or 0x00). */
+static void head_reserved(uint8_t command, uint8_t reserved) {
+    add(0x81, 0, 1);
+    add(0x28, 0, 1);
+    add(command, 0x5a, 1);
+    add(reserved, 0x00, 1);
+}
+
+static void test_fast_ack(void) {
+    uint8_t result;
+    mmce_fs_set_fast_ack(2, 1); /* invalid slot: ignored */
+    assert(!mmce_fs_get_fast_ack(2) && !mmce_fs_get_fast_ack(1));
+    mmce_fs_set_fast_ack(1, 1);
+    assert(mmce_fs_get_fast_ack(1) && !mmce_fs_get_fast_ack(0));
+    /* 0x12: fast enough, every selection (request and POLL) asks for it. */
+    mmce_fs_set_baud(1, 0x12);
+    reset_script();
+    head_reserved(0x02, 0xa5);
+    add(9, 0, 1);
+    busy();
+    next_transfer();
+    head_reserved(0x0d, 0xa5);
+    add(0x00, 0x00, 1);
+    add(0x00, 0x00, 1); /* result OK */
+    term();
+    next_transfer();
+    assert(mmce_fs_close_file(&link, 1, 9, &result) == 0 && result == 0);
+    assert(begins == 2 && ends == 2 && last_baud == 0x12);
+    /* 0x22: too slow for the short ACK, the reserved byte stays 0x00. */
+    mmce_fs_set_baud(1, 0x22);
+    reset_script();
+    head_reserved(0x02, 0x00);
+    add(9, 0, 1);
+    add(0x00, 0x00, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_close_file(&link, 1, 9, &result) == 0 && result == 0);
+    /* Standard rate: never. */
+    mmce_fs_set_baud(1, 0x88);
+    reset_script();
+    head_reserved(0x02, 0x00);
+    add(9, 0, 1);
+    add(0x00, 0x00, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_close_file(&link, 1, 9, &result) == 0 && baud_calls == 0);
+    mmce_fs_set_fast_ack(1, 0);
+}
+
+static void test_unsupported_and_busy(void) {
+    uint8_t handle = 0x55, result = 0x55;
+    /* A 1.0 device answers an unknown subcommand with FF and no ACK. */
+    reset_script();
+    add(0x81, 0, 1);
+    add(0x28, 0, 1);
+    add(0x10, 0x5a, 1);
+    add(0x00, 0xff, 1);
+    noack_at = offset - 1U;
+    next_transfer();
+    assert(mmce_fs_open_disc(&link, 1, "a.cue", &handle, &result) == MMCE_FS_UNSUPPORTED);
+    assert(begins == 1 && ends == 1 && handle == 0x55);
+    /* A custom bus that cannot take SIO now: nothing selected, nothing sent. */
+    reset_script();
+    select_result = MMCE_FS_BUSY;
+    assert(mmce_fs_close_file(&link, 1, 3, &result) == MMCE_FS_BUSY);
+    assert(mmce_fs_abort_step(&link, 1) == MMCE_FS_BUSY);
+    assert(begins == 0 && ends == 0);
+    select_result = -1;
+    assert(mmce_fs_abort_step(&link, 1) == MMCE_FS_TRANSPORT);
+    /* abort_step: BUSY -> 1 (call again), idle -> 0. */
+    reset_script();
+    add(0x81, 0, 1);
+    add(0x28, 0, 1);
+    add(0x0e, 0x5a, 1);
+    add(0, 0xf0, 0);
+    term();
+    next_transfer();
+    add(0x81, 0, 1);
+    add(0x28, 0, 1);
+    add(0x0e, 0x5a, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_abort_step(&link, 1) == 1);
+    assert(mmce_fs_abort_step(&link, 1) == 0);
+    assert(begins == 2 && ends == 2 && waits == 0);
+}
+
+static void read_at_params(uint8_t handle, uint32_t at, uint32_t length) {
+    unsigned blocks = (length + MMCE_FS_BLOCK_SIZE - 1) / MMCE_FS_BLOCK_SIZE;
+    unsigned final = length ? (length - 1) % MMCE_FS_BLOCK_SIZE + 1 : 0;
+    head(0x14);
+    add(handle, 0, 1);
+    for (int shift = 24; shift >= 0; shift -= 8)
+        add((uint8_t)(at >> shift), 0, 1);
+    add((uint8_t)(blocks >> 8), 0, 1);
+    add((uint8_t)blocks, 0, 1);
+    add((uint8_t)(final >> 8), 0, 1);
+    add((uint8_t)final, 0, 1);
+}
+
+static void payload(unsigned length, unsigned first) {
+    for (unsigned i = 0; i < length; ++i)
+        add(0, (uint8_t)(first + i), 1);
+}
+
+static void test_read_at(void) {
+    uint8_t data[512], result = 0xee;
+    uint32_t received = 99;
+    /* Hit: the device streams in the request transfer itself. */
+    reset_script();
+    read_at_params(4, 0x12345678U, 300);
+    block_header(0, 256);
+    payload(256, 0);
+    add(0, 1, 1);           /* another block follows */
+    block_header(1, 44);
+    payload(44, 256);
+    add(0, 0, 1);           /* stop: request complete, no footer */
+    term();
+    next_transfer();
+    assert(mmce_fs_read_at(&link, 1, 4, 0x12345678U, data, 300, &received, &result) == 0);
+    assert(result == MMCE_FS_RESULT_OK && received == 300 && begins == 1);
+    for (unsigned i = 0; i < 300; ++i)
+        assert(data[i] == (uint8_t)i);
+    /* Miss: BUSY, then the stream on POLL. */
+    reset_script();
+    read_at_params(4, 4096, 256);
+    busy();
+    next_transfer();
+    poll_head();
+    block_header(0, 256);
+    payload(256, 7);
+    add(0, 0, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_read_at(&link, 1, 4, 4096, data, 256, &received, &result) == 0);
+    assert(result == MMCE_FS_RESULT_OK && received == 256 && begins == 2 && data[0] == 7);
+    /* Hit that runs into EOF: a short block, then the footer on POLL. */
+    reset_script();
+    read_at_params(4, 0, 300);
+    block_header(0, 100);
+    payload(100, 0);
+    add(0, 0, 1);
+    term();
+    next_transfer();
+    poll_head();
+    add(0, 0x02, 1);        /* COMPLETE */
+    add(0, MMCE_FS_RESULT_EOF, 1);
+    add(0, 0, 1);
+    add(0, 0, 1);
+    add(0, 0, 1);
+    add(0, 100, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_read_at(&link, 1, 4, 0, data, 300, &received, &result) == 0);
+    assert(result == MMCE_FS_RESULT_EOF && received == 100);
+    /* Immediate rejection: completion footer with count 0. */
+    reset_script();
+    read_at_params(4, 0, 16);
+    add(0, 0x02, 1);
+    add(0, MMCE_FS_RESULT_BAD_HANDLE, 1);
+    add(0, 0, 1);
+    add(0, 0, 1);
+    add(0, 0, 1);
+    add(0, 0, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_read_at(&link, 1, 4, 0, data, 16, &received, &result) == 0);
+    assert(result == MMCE_FS_RESULT_BAD_HANDLE && received == 0 && begins == 1);
+    /* Arguments: no I/O. */
+    reset_script();
+    assert(mmce_fs_read_at(&link, 1, 4, 0xffffff00U, data, 512, &received, &result) == MMCE_FS_ARGUMENT);
+    assert(mmce_fs_read_at(&link, 1, 4, 0, 0, 16, &received, &result) == MMCE_FS_ARGUMENT);
+    assert(begins == 0);
+}
+
+static void test_disc(void) {
+    static uint8_t data[2 * 2352];
+    uint8_t handle = 0, result = 0xee;
+    uint32_t received = 0;
+    mmce_fs_toc_t toc;
+    const char path[] = "PS1-Games/X.cue";
+    assert(mmce_fs_sector_size(MMCE_FS_SECTOR_DATA) == 2048 && mmce_fs_sector_size(MMCE_FS_SECTOR_RAW) == 2352);
+    assert(mmce_fs_sector_size(MMCE_FS_SECTOR_RAW_NOSYNC) == 2340 && mmce_fs_sector_size(MMCE_FS_SECTOR_FORM2) == 2328);
+    assert(mmce_fs_sector_size((mmce_fs_sector_format_t)9) == 0);
+    /* OPEN_DISC: path, BUSY, handle frame on POLL. */
+    reset_script();
+    head(0x10);
+    add(0, 0, 1);
+    add(sizeof(path), 0, 1);
+    for (unsigned i = 0; i < sizeof(path); ++i)
+        add((uint8_t)path[i], 0, 1);
+    busy();
+    next_transfer();
+    poll_head();
+    add(0, 0x00, 1);
+    add(0, 0x05, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_open_disc(&link, 1, path, &handle, &result) == 0 && result == 0 && handle == 5);
+    /* GET_TOC: one selection. Summary, then a track. */
+    reset_script();
+    head(0x11);
+    add(5, 0, 1);
+    add(0, 0, 1);
+    add(0, 0x00, 1);
+    add(0, 1, 1);
+    add(0, 2, 1);
+    add(0, 0x00, 1);
+    add(0, 0x04, 1);
+    add(0, 0x5f, 1);
+    add(0, 0x10, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_toc(&link, 1, 5, 0, &toc, &result) == 0 && result == 0);
+    assert(toc.first == 1 && toc.last == 2 && toc.lba == 0x45f10U && begins == 1);
+    reset_script();
+    head(0x11);
+    add(5, 0, 1);
+    add(9, 0, 1);
+    add(0, MMCE_FS_RESULT_RANGE, 1);
+    for (unsigned i = 0; i < 6; ++i)
+        add(0, 0, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_toc(&link, 1, 5, 9, &toc, &result) == 0 && result == MMCE_FS_RESULT_RANGE);
+    assert(toc.first == 0 && toc.lba == 0);
+    /* READ_SECTORS: 2 RAW sectors = 4704 bytes, 19 blocks, over two POLLs. */
+    reset_script();
+    head(0x12);
+    add(5, 0, 1);
+    add(0x00, 0, 1);
+    add(0x00, 0, 1);
+    add(0x00, 0, 1);
+    add(0x10, 0, 1);
+    add(0x00, 0, 1);
+    add(0x02, 0, 1);
+    add(MMCE_FS_SECTOR_RAW, 0, 1);
+    busy();
+    next_transfer();
+    poll_head();
+    for (unsigned b = 0; b < 10; ++b) {
+        block_header(b, 256);
+        payload(256, b * 256U);
+        add(0, b < 9 ? 1 : 0, 1);
+    }
+    term();
+    next_transfer();
+    poll_head();
+    for (unsigned b = 10; b < 19; ++b) {
+        unsigned length = b < 18 ? 256U : 2U * 2352U - 18U * 256U;
+        block_header(b, length);
+        payload(length, b * 256U);
+        add(0, b < 18 ? 1 : 0, 1);
+    }
+    term();
+    next_transfer();
+    assert(mmce_fs_read_sectors(&link, 1, 5, 16, 2, MMCE_FS_SECTOR_RAW, data, &received, &result) == 0);
+    assert(result == MMCE_FS_RESULT_OK && received == sizeof(data) && begins == 3);
+    for (unsigned i = 0; i < sizeof(data); ++i)
+        assert(data[i] == (uint8_t)i);
+    /* Arguments: unknown format, zero count, too large. */
+    reset_script();
+    assert(mmce_fs_read_sectors(&link, 1, 5, 0, 1, (mmce_fs_sector_format_t)7, data, &received, &result) == MMCE_FS_ARGUMENT);
+    assert(mmce_fs_read_sectors(&link, 1, 5, 0, 0, MMCE_FS_SECTOR_DATA, data, &received, &result) == MMCE_FS_ARGUMENT);
+    assert(mmce_fs_read_sectors(&link, 1, 5, 0, 513, MMCE_FS_SECTOR_DATA, data, &received, &result) == MMCE_FS_ARGUMENT);
+    assert(begins == 0);
+    /* CLOSE_DISC */
+    reset_script();
+    head(0x13);
+    add(5, 0, 1);
+    add(0, 0x00, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_close_disc(&link, 1, 5, &result) == 0 && result == 0);
+}
+
 int main(void) {
     test_protocol();
     test_seek64();
@@ -828,6 +1110,10 @@ int main(void) {
     test_abort();
     test_directory_validation();
     test_confirmed_write_count();
+    test_fast_ack();
+    test_unsupported_and_busy();
+    test_read_at();
+    test_disc();
     link.receive_block = receive_block;
     test_protocol();
     test_seek64();
@@ -839,7 +1125,12 @@ int main(void) {
     test_abort();
     test_directory_validation();
     test_confirmed_write_count();
-    puts("MMCE FS tests passed: reads, framing, chaining, EOF, errors, retries");
+    test_fast_ack();
+    test_unsupported_and_busy();
+    test_read_at();
+    test_disc();
+    puts("MMCE FS tests passed: reads, framing, chaining, EOF, errors, retries, "
+         "fast ACK, unsupported/busy, READ_AT, disc images");
     return 0;
 }
 /* SPDX-License-Identifier: MIT */

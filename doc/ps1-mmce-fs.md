@@ -47,6 +47,21 @@ and observe ACK high before the next field. They provide no additional integrity
 guarantee. Headers, block metadata, availability, and footers use normal byte
 exchanges. A host must validate such acceleration for its device and wiring.
 
+#### Fast ACK request (extension)
+
+A host that already runs the payload at reload `0x20` or faster may send `A5`
+instead of `00` in the reserved header byte (wire byte 3). The device answers
+`00` as usual and, for the rest of that selection only, asserts /ACK about
+0.5 µs after each byte instead of the stock ~3.2 µs; the pulse width stays
+2.4 µs. Deselection restores the stock timing, so every selection that wants it
+requests it again (including each POLL). At slower reloads the request must not
+be sent: the shortened ACK could then fall inside the byte. Firmware without
+the extension ignores the value, so no probing or fallback is needed. ABORT has
+no reserved byte and always uses stock timing. The stock timing meets the
+console's own requirements (psx-spx: /ACK low for at least 2 µs, not within
+the first 2–3 µs after the last clock); the fast timing is only for hosts that
+poll ACK themselves, never for the BIOS card driver.
+
 The SDK uses bounded approximately 10 ms byte waits, 100 µs poll spacing and at
 most 2,000 consecutive idle polls. The total wall time also includes wire and
 storage time. These are SDK limits, not a promise that every SD operation takes
@@ -69,7 +84,7 @@ have occurred.
 | 0 | `81` | `XX` | Memory-card device select |
 | 1 | `28` | `XX` | MMCE FS command |
 | 2 | Subcommand | `5A` | Filesystem selector and identification marker |
-| 3 | `00` | `00` | Reserved byte; omitted for `ABORT` |
+| 3 | `00` or `A5` | `00` | Reserved byte; `A5` = fast ACK request (see SIO and ACK); omitted for `ABORT` |
 | 4… | Body | Body | Subcommand-specific exchange |
 
 The initial header uses the standard clock. A validated accelerated host may
@@ -97,6 +112,15 @@ reply. Deselect after observing that terminal response.
 | `0C` | CLOSE_DIR | Handle | Result |
 | `0D` | POLL | None | Active stage's response |
 | `0E` | ABORT | None, no reserved header byte | BUSY or terminator |
+| `10` | OPEN_DISC | Path of a `.cue` | Result, disc handle — [disc extension](ps1-mmce-disc.md) |
+| `11` | GET_TOC | Disc handle, track | TOC frame — [disc extension](ps1-mmce-disc.md) |
+| `12` | READ_SECTORS | Disc handle, LBA, count, format | Read stream — [disc extension](ps1-mmce-disc.md) |
+| `13` | CLOSE_DISC | Disc handle | Result — [disc extension](ps1-mmce-disc.md) |
+| `14` | READ_AT | Handle, offset, block count, final length | Read stream — extension, see below |
+
+`10`–`14` are extensions on top of 1.0; `0F` is unassigned. A client discovers
+an extension by using it: a device without it answers terminal `FF` at wire
+byte 3 (see Common header) and nothing is staged.
 
 ### Results
 
@@ -451,6 +475,41 @@ close them explicitly. Pending results/blocks are discarded. Already accepted
 write bytes are not undone. Interrupted-read position is not a host guarantee:
 seek explicitly to a known offset before issuing a fresh READ_FILE. An ABORT
 timeout or failed seek ends automatic recovery; do not continue on dirty state.
+
+## 14 — READ_AT (extension)
+
+Positionless read: one transaction replaces SEEK_FILE + READ_FILE. The device
+keeps a read-ahead ring per file handle and refills it while idle, so a request
+at or shortly after the previous one usually starts streaming at once.
+
+| Body offset | OUT | IN | Description |
+|---:|---|---|---|
+| 0 | Handle | `00` | Readable file |
+| 1–4 | Offset:u32 | `00` | Byte offset; offset + requested bytes must not exceed 2³² |
+| 5–6 | Block count B:u16 | `00` | As READ_FILE |
+| 7–8 | Final length L:u16 | `00` | As READ_FILE |
+| Next | `00*` | `01`, `F0` or `02` | Ring hit: first block (Read block body); miss: BUSY; or immediate completion footer |
+
+Length rules, the block stream, availability bytes, short blocks at EOF and the
+completion footer are exactly those of READ_FILE (§03). On a hit, the read block
+body starts at the next byte of this same selection; on a miss, the stream
+follows on POLL. Validation failures return the completion footer with count
+zero (e.g. RANGE, BAD_HANDLE, INTERNAL while another stage is outstanding).
+
+Rules:
+
+* The handle's file position is **unspecified** afterwards. SEEK_FILE before
+  using READ_FILE or WRITE_FILE on the same handle.
+* A new READ_AT replaces an unfinished READ_AT stream without ABORT. Other
+  staged commands discard the read-ahead ring first; it is refilled later.
+* The ring holds data of one handle at a time; alternating handles still works
+  but every switch is a miss.
+* Firmware without the extension answers terminal `FF` at wire byte 3.
+
+Example: 300 bytes at offset `0x1000` from handle 4, ring hit:
+OUT `81 28 14 00 04 00 00 10 00 00 02 00 2C`, then clock `01 00 00 01 00`,
+256 payload bytes, availability `01`, `01 00 01 00 2C`, 44 payload bytes,
+availability `00`, terminal `FF`. The full count has been delivered: no footer.
 
 ## Worked read exchange
 

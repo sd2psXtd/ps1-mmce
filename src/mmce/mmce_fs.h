@@ -18,6 +18,12 @@
  * answers BUSY (0xf0) and finishes in later transfers. The read stream may
  * briefly wait for an already-buffered next block. This client drives the
  * FS_POLL (0x0d) loop between transfers.
+ *
+ * Extensions on top of protocol 1.0 (doc/ps1-mmce-fs.md, doc/ps1-mmce-disc.md):
+ * disc images (OPEN_DISC, GET_TOC, READ_SECTORS, CLOSE_DISC), positionless
+ * reads (READ_AT) and the fast ACK request. A device without an extension
+ * rejects it at the reserved header byte; the call then returns
+ * MMCE_FS_UNSUPPORTED without side effects, and the client may fall back.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -31,6 +37,13 @@ enum {
     MMCE_FS_REPLY = -2,
     MMCE_FS_ARGUMENT = -3,
     MMCE_FS_RANGE = -4,
+    /** The device rejected the subcommand (terminal FF at the reserved header
+     * byte): an extension the firmware does not implement. Nothing was staged. */
+    MMCE_FS_UNSUPPORTED = -5,
+    /** A custom bus could not take the SIO right now (its select returned this
+     * value) and nothing was transferred; retry later. sio_bus_default() never
+     * returns it. */
+    MMCE_FS_BUSY = -16,
 };
 
 /** @brief Device operation results, returned separately from client errors. */
@@ -129,6 +142,21 @@ void mmce_fs_set_read_ack(unsigned slot, sio_block_ack_t policy);
 /** @brief Get read-payload policy; invalid slots return SIO_BLOCK_ACK_EACH. */
 sio_block_ack_t mmce_fs_get_read_ack(unsigned slot);
 
+/** @brief Fastest reload at which the fast ACK request is sent. */
+#define MMCE_FS_FAST_ACK_MAX_RELOAD 0x20U
+/** @brief Request the device's short ACK delay on connector 0/1.
+ * @param enable Nonzero sends the fast ACK request (0xA5 instead of 0x00 in the
+ * reserved header byte) in every selection that runs at a payload reload of
+ * MMCE_FS_FAST_ACK_MAX_RELOAD or faster (mmce_fs_set_baud). The device then
+ * pulls /ACK 0.5 us instead of 3.2 us after each byte for the rest of that
+ * selection; every deselect restores the stock timing. Slower reloads always
+ * send 0x00: there the shortened ACK could fall inside the byte.
+ * @note Firmware without the feature ignores the value (no fallback needed).
+ * Default off; invalid slots are ignored. Performs no hardware I/O. */
+void mmce_fs_set_fast_ack(unsigned slot, int enable);
+/** @brief Whether the fast ACK request is enabled; invalid slots return 0. */
+int mmce_fs_get_fast_ack(unsigned slot);
+
 /** @brief Reset repoll counts and read timing diagnostics.
  * @note Counts full, non-final read blocks whose zero availability byte required a
  * later FS_POLL transfer. Initial BUSY polls and EOF/footer polls are excluded. */
@@ -151,6 +179,10 @@ void mmce_fs_read_timing_get(mmce_fs_read_timing_t* timing);
 /** @brief Cancel a staged operation after a framing/transport failure.
  * @note Uses the standard-speed command header and does not invalidate open handles. */
 int mmce_fs_abort(const mc_link_t *link, unsigned slot);
+/** @brief One ABORT transaction, for callers that must not block.
+ * @return MMCE_FS_OK when the device is idle, 1 while it still answers BUSY
+ * (call again later), or a negative client error (MMCE_FS_BUSY: bus not taken). */
+int mmce_fs_abort_step(const mc_link_t *link, unsigned slot);
 
 /** @brief Query and validate MFS1 capabilities; capabilities/result are optional. */
 int mmce_fs_get_capabilities(const mc_link_t *link, unsigned slot,
@@ -171,6 +203,19 @@ int mmce_fs_close_file(const mc_link_t *link, unsigned slot, uint8_t handle,
  */
 int mmce_fs_read_file(const mc_link_t *link, unsigned slot, uint8_t handle,
                        uint8_t *data, uint32_t requested, uint32_t *received, uint8_t *result);
+/**
+ * @brief Positionless read of at most MMCE_FS_MAX_READ_REQUEST bytes at offset.
+ * @param offset Byte offset; offset + requested must not exceed 4 GiB.
+ * @param data Required for nonzero requested.
+ * @param[out] received Optional count, zero initially and partial on failure.
+ * @return As mmce_fs_read_file; MMCE_FS_UNSUPPORTED on firmware without READ_AT.
+ * @note One transaction instead of SEEK_FILE + READ_FILE. The device keeps a
+ * read-ahead ring per handle: a request at or shortly after the previous one
+ * starts streaming in the same transfer. The handle's file position is
+ * unspecified afterwards; seek before using READ_FILE or WRITE_FILE on it.
+ */
+int mmce_fs_read_at(const mc_link_t *link, unsigned slot, uint8_t handle, uint32_t offset,
+                    uint8_t *data, uint32_t requested, uint32_t *received, uint8_t *result);
 /** @brief Consume a received block before its scratch buffer is reused.
  * @note Streams a single READ_FILE request into caller-provided 256-byte scratch
  * space. The sink runs while the card is selected and must not use SIO. */
@@ -228,6 +273,59 @@ int mmce_fs_read_dir(const mc_link_t *link, unsigned slot, uint8_t handle,
 /** @brief Close a device directory handle. */
 int mmce_fs_close_dir(const mc_link_t *link, unsigned slot, uint8_t handle,
                       uint8_t *result);
+
+/* ---- Disc image extension (doc/ps1-mmce-disc.md) ---- */
+
+/** @brief READ_SECTORS formats and their bytes per sector. */
+typedef enum {
+    MMCE_FS_SECTOR_DATA = 0,       /**< 2048: user data (MODE1 / MODE2 Form 1) */
+    MMCE_FS_SECTOR_RAW_NOSYNC = 1, /**< 2340: header..EDC/ECC, CD mode 0x20 */
+    MMCE_FS_SECTOR_RAW = 2,        /**< 2352: whole sector, also audio */
+    MMCE_FS_SECTOR_FORM2 = 3,      /**< 2328: subheader excluded, CD mode 0x10 */
+} mmce_fs_sector_format_t;
+/** @brief Bytes per sector of a format; 0 for an unknown format. */
+uint32_t mmce_fs_sector_size(mmce_fs_sector_format_t format);
+
+/** @brief GET_TOC track types. */
+enum { MMCE_FS_TRACK_AUDIO = 0, MMCE_FS_TRACK_MODE1 = 1, MMCE_FS_TRACK_MODE2 = 2 };
+
+/** @brief GET_TOC reply. LBA 0 is MSF 00:02:00 (libcd CdPosToInt). */
+typedef struct {
+    uint8_t first; /**< Summary: first track number. Track: type (MMCE_FS_TRACK_*). */
+    uint8_t last;  /**< Summary: last track number. Track: 0. */
+    uint32_t lba;  /**< Summary: lead-out LBA. Track: INDEX 01 LBA. */
+} mmce_fs_toc_t;
+
+/**
+ * @brief Mount the CD image described by a CUE sheet.
+ * @param[out] handle Disc handle, valid on device success. Disc handles are
+ * rejected by the file and directory calls and count against max_handles.
+ * @return MMCE_FS_UNSUPPORTED on firmware without the disc extension.
+ * @note One disc can be mounted at a time (a second open reports NO_HANDLES).
+ */
+int mmce_fs_open_disc(const mc_link_t *link, unsigned slot, const char *cue_path,
+                      uint8_t *handle, uint8_t *result);
+/** @brief Unmount a disc handle. */
+int mmce_fs_close_disc(const mc_link_t *link, unsigned slot, uint8_t handle,
+                       uint8_t *result);
+/**
+ * @brief Read the table of contents of a mounted disc (one selection, no POLL).
+ * @param track 0 for the summary, 1..99 for one track (binary, not BCD).
+ * @param[out] toc Optional; zeroed on a device error. RANGE: no such track.
+ */
+int mmce_fs_get_toc(const mc_link_t *link, unsigned slot, uint8_t handle, uint8_t track,
+                    mmce_fs_toc_t *toc, uint8_t *result);
+/**
+ * @brief Read count sectors starting at lba in the given format.
+ * @param data Required; receives count * mmce_fs_sector_size(format) bytes,
+ * at most MMCE_FS_MAX_READ_REQUEST.
+ * @param[out] received Optional byte count, partial on failure.
+ * @note A request may cross track and file boundaries. A read reaching the
+ * lead-out returns the readable prefix with device EOF.
+ */
+int mmce_fs_read_sectors(const mc_link_t *link, unsigned slot, uint8_t handle, uint32_t lba,
+                         uint16_t count, mmce_fs_sector_format_t format, uint8_t *data,
+                         uint32_t *received, uint8_t *result);
 
 #endif
 /* SPDX-License-Identifier: MIT */

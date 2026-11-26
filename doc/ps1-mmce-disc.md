@@ -1,9 +1,10 @@
-# PS1 MMCE FS — Disc Image Extension (draft)
+# PS1 MMCE FS — Disc Image Extension
 
-Status: **accepted draft**, 2026-11-17 (IDs/probing, unsupported CUE
-content, 1 MiB limit agreed; device caches descriptors for the last two read
-tracks only). Extends protocol 1.0
-(`ps1-mmce-fs.md`) without changing any 1.0 command or frame.
+Status: **implemented** — sd2psx firmware (PS1 MMCE FS), the PCSX-Redux MMCE
+device model, and this repository's client API (`mmce_fs_open_disc`,
+`mmce_fs_get_toc`, `mmce_fs_read_sectors`, `mmce_fs_close_disc` in
+`mmce/mmce_fs.h`). Extends protocol 1.0 ([ps1-mmce-fs.md](ps1-mmce-fs.md))
+without changing any 1.0 command or frame.
 
 ## Purpose
 
@@ -26,7 +27,8 @@ It does not play audio; audio tracks are only readable as raw frames.
 
 No new capability field. A client probes by sending `OPEN_DISC`: a 1.0 device
 answers the unsupported subcommand with terminal `FF` at wire byte 3 (1.0
-§Common header). The client must then fall back to file access or refuse.
+§Common header), without an ACK. The client must then fall back to file access
+or refuse; the library reports this as `MMCE_FS_UNSUPPORTED`.
 `GET_CAPABILITIES` is unchanged.
 
 ## Subcommands
@@ -168,8 +170,8 @@ Read sector LBA 16 (the ISO primary volume descriptor) as DATA from handle 2:
   through the CUE map", reading 2352- or 2048-byte sectors and copying the
   selected slice into ring blocks. GET_TOC is answered on the SIO core from
   the mounted map.
-* **Console client** (patcher v2 resident): `CdRead` maps directly to
-  READ_SECTORS with DATA (or RAW_NOSYNC/FORM2 per `CdlSetmode`), `GetTN`/
-  `GetTD`/`CdGetToc` to GET_TOC.
+* **Console client**: `mmce/mmce_fs.h` in this repository. A CD-library
+  replacement maps `CdRead` to READ_SECTORS with DATA (or RAW_NOSYNC/FORM2 per
+  `CdlSetmode`), and `GetTN`/`GetTD`/`CdGetToc` to GET_TOC.
 * **Emulator**: the custom PCSX-Redux MMCE device (`src/core/mmce.cc`) needs
   the same four commands for testing; behaviour must match this document.

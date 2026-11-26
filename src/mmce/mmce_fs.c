@@ -20,6 +20,12 @@ enum {
     MMCE_FS_CLOSE_DIR = 0x0c,
     MMCE_FS_POLL = 0x0d,
     MMCE_FS_ABORT = 0x0e,
+    MMCE_FS_OPEN_DISC = 0x10,
+    MMCE_FS_GET_TOC = 0x11,
+    MMCE_FS_READ_SECTORS = 0x12,
+    MMCE_FS_CLOSE_DISC = 0x13,
+    MMCE_FS_READ_AT = 0x14,
+    MMCE_FS_FAST_ACK_REQUEST = 0xa5,
     MMCE_FS_STREAM_BLOCK_READY = 0x01,
     MMCE_FS_STREAM_COMPLETE = 0x02,
     MMCE_FS_STATUS_BUSY = 0xf0,
@@ -31,6 +37,7 @@ enum {
 
 static uint16_t mmce_fs_baud[2] = {0x88, 0x88};
 static sio_block_ack_t mmce_fs_read_ack[2];
+static uint8_t mmce_fs_fast_ack[2];
 static uint32_t mmce_fs_read_repoll_count;
 #ifndef MC_LINK_LOADER
 static mmce_fs_read_timing_t mmce_fs_read_timing;
@@ -53,6 +60,15 @@ void mmce_fs_set_read_ack(unsigned slot, sio_block_ack_t policy) {
 
 sio_block_ack_t mmce_fs_get_read_ack(unsigned slot) {
     return slot < 2U ? mmce_fs_read_ack[slot] : SIO_BLOCK_ACK_EACH;
+}
+
+void mmce_fs_set_fast_ack(unsigned slot, int enable) {
+    if (slot < 2U)
+        mmce_fs_fast_ack[slot] = enable != 0;
+}
+
+int mmce_fs_get_fast_ack(unsigned slot) {
+    return slot < 2U ? mmce_fs_fast_ack[slot] : 0;
 }
 
 void mmce_fs_read_stats_reset(void) {
@@ -111,8 +127,9 @@ static int begin_transaction(transaction_t* transaction, const mc_link_t* link,
     transaction->link = link;
     transaction->active = 0;
     transaction->read_ack = mmce_fs_get_read_ack(slot);
-    if (link->select(link->ctx, slot))
-        return MMCE_FS_TRANSPORT;
+    int selected = link->select(link->ctx, slot);
+    if (selected)
+        return selected == MMCE_FS_BUSY ? MMCE_FS_BUSY : MMCE_FS_TRANSPORT;
     transaction->active = 1;
     if (exchange(transaction, 0x81, &response, 1) || exchange(transaction, 0x28, &response, 1))
         goto transport_error;
@@ -127,7 +144,17 @@ static int begin_transaction(transaction_t* transaction, const mc_link_t* link,
         if (!link->set_baud || link->set_baud(link->ctx, baud))
             goto transport_error;
     }
-    if (exchange(transaction, 0, &response, 1))
+    /* Reserved byte, the first one at the payload rate: the fast ACK request
+       where the rate allows it. A device that does not know the subcommand
+       answers terminal FF here and does not ACK it. */
+    uint8_t reserved = mmce_fs_get_fast_ack(slot) && baud != 0x88 &&
+        baud <= MMCE_FS_FAST_ACK_MAX_RELOAD ? MMCE_FS_FAST_ACK_REQUEST : 0x00;
+    int error = exchange(transaction, reserved, &response, 1);
+    if (response == 0xff) {
+        close_transaction(transaction);
+        return MMCE_FS_UNSUPPORTED;
+    }
+    if (error)
         goto transport_error;
     if (response != 0x00)
         goto reply_error;
@@ -150,42 +177,49 @@ static int finish_transaction(transaction_t* transaction) {
     return response == 0xff ? MMCE_FS_OK : MMCE_FS_REPLY;
 }
 
-int mmce_fs_abort(const mc_link_t* link, unsigned slot) {
+int mmce_fs_abort_step(const mc_link_t* link, unsigned slot) {
+    transaction_t transaction = {0};
+    uint8_t response;
     if (!link || !link->select || !link->xfer || !link->deselect || slot > 1)
         return MMCE_FS_ARGUMENT;
+    /* ABORT has no reserved byte and always runs at the standard rate. */
+    int selected = link->select(link->ctx, slot);
+    if (selected)
+        return selected == MMCE_FS_BUSY ? MMCE_FS_BUSY : MMCE_FS_TRANSPORT;
+    transaction.link = link;
+    transaction.active = 1;
+    if (exchange(&transaction, 0x81, &response, 1) ||
+        exchange(&transaction, 0x28, &response, 1) ||
+        exchange(&transaction, MMCE_FS_ABORT, &response, 1)) {
+        close_transaction(&transaction);
+        return MMCE_FS_TRANSPORT;
+    }
+    if (response != 0x5a) {
+        close_transaction(&transaction);
+        return MMCE_FS_REPLY;
+    }
+    if (exchange(&transaction, 0, &response, 0)) {
+        close_transaction(&transaction);
+        return MMCE_FS_TRANSPORT;
+    }
+    if (response == 0xff) {
+        close_transaction(&transaction);
+        return MMCE_FS_OK;
+    }
+    if (response != MMCE_FS_STATUS_BUSY) {
+        close_transaction(&transaction);
+        return MMCE_FS_REPLY;
+    }
+    int error = finish_transaction(&transaction);
+    return error ? error : 1;
+}
+
+int mmce_fs_abort(const mc_link_t* link, unsigned slot) {
     for (unsigned attempt = 0; attempt < MMCE_FS_POLL_LIMIT; ++attempt) {
-        transaction_t transaction;
-        uint8_t response;
-        if (attempt && link->wait_us)
+        if (attempt && link && link->wait_us)
             link->wait_us(link->ctx, MMCE_FS_POLL_DELAY_US);
-        if (link->select(link->ctx, slot))
-            return MMCE_FS_TRANSPORT;
-        transaction.link = link;
-        transaction.active = 1;
-        if (exchange(&transaction, 0x81, &response, 1) ||
-            exchange(&transaction, 0x28, &response, 1) ||
-            exchange(&transaction, MMCE_FS_ABORT, &response, 1)) {
-            close_transaction(&transaction);
-            return MMCE_FS_TRANSPORT;
-        }
-        if (response != 0x5a) {
-            close_transaction(&transaction);
-            return MMCE_FS_REPLY;
-        }
-        if (exchange(&transaction, 0, &response, 0)) {
-            close_transaction(&transaction);
-            return MMCE_FS_TRANSPORT;
-        }
-        if (response == 0xff) {
-            close_transaction(&transaction);
-            return MMCE_FS_OK;
-        }
-        if (response != MMCE_FS_STATUS_BUSY) {
-            close_transaction(&transaction);
-            return MMCE_FS_REPLY;
-        }
-        int error = finish_transaction(&transaction);
-        if (error)
+        int error = mmce_fs_abort_step(link, slot);
+        if (error != 1)
             return error;
     }
     return MMCE_FS_REPLY;
@@ -354,10 +388,11 @@ static int receive_frame(transaction_t* transaction, frame_shape_t shape, uint8_
 
 typedef struct op_args {
     uint8_t handle;
-    uint8_t flags;
+    uint8_t flags;  /* open flags; READ_SECTORS: format */
     uint8_t whence;
-    uint64_t value;
+    uint64_t value; /* READ/WRITE: byte count; SEEK: offset; READ_AT: offset; READ_SECTORS: LBA */
     const char* path[2];
+    uint32_t length; /* READ_AT: byte count; READ_SECTORS: sector count */
 } op_args_t;
 
 typedef int (*params_fn)(transaction_t* transaction, const op_args_t* args);
@@ -395,17 +430,44 @@ static int send_stream_params(transaction_t* transaction, const op_args_t* args)
     return error;
 }
 
-static int send_read_params(transaction_t* transaction, const op_args_t* args) {
-    uint32_t requested = args->value;
+/** @brief Block count and final block length of a READ_FILE-style request. */
+static int send_read_length(transaction_t* transaction, uint32_t requested) {
     uint16_t blocks = requested ?
         (uint16_t)((requested + MMCE_FS_BLOCK_SIZE - 1U) / MMCE_FS_BLOCK_SIZE) : 0U;
     uint16_t final_length = requested ?
         (uint16_t)(requested - (uint32_t)(blocks - 1U) * MMCE_FS_BLOCK_SIZE) : 0U;
-    int error = send_zeroed(transaction, args->handle);
-    if (!error)
-        error = send_u16(transaction, blocks);
+    int error = send_u16(transaction, blocks);
     if (!error)
         error = send_u16(transaction, final_length);
+    return error;
+}
+
+static int send_read_params(transaction_t* transaction, const op_args_t* args) {
+    int error = send_zeroed(transaction, args->handle);
+    if (!error)
+        error = send_read_length(transaction, (uint32_t)args->value);
+    return error;
+}
+
+/* READ_AT: handle, offset:u32, then the READ_FILE length fields. */
+static int send_read_at_params(transaction_t* transaction, const op_args_t* args) {
+    int error = send_zeroed(transaction, args->handle);
+    if (!error)
+        error = send_u32(transaction, (uint32_t)args->value);
+    if (!error)
+        error = send_read_length(transaction, args->length);
+    return error;
+}
+
+/* READ_SECTORS: handle, LBA:u32, count:u16, format. */
+static int send_read_sectors_params(transaction_t* transaction, const op_args_t* args) {
+    int error = send_zeroed(transaction, args->handle);
+    if (!error)
+        error = send_u32(transaction, (uint32_t)args->value);
+    if (!error)
+        error = send_u16(transaction, (uint16_t)args->length);
+    if (!error)
+        error = send_zeroed(transaction, args->flags);
     return error;
 }
 
@@ -542,26 +604,31 @@ int mmce_fs_get_capabilities(const mc_link_t* link, unsigned slot,
 
 int mmce_fs_open_file(const mc_link_t* link, unsigned slot, uint8_t flags, const char* path,
                       uint8_t* handle, uint8_t* result) {
-    op_args_t args = {0, flags, 0, 0, {path, 0}};
+    op_args_t args = {0, flags, 0, 0, {path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_OPEN_FILE, send_open_params, &args,
                       FRAME_OPEN, FRAME_OPEN, result, handle, 0);
 }
 
 static int staged_close(const mc_link_t* link, unsigned slot, uint8_t command, uint8_t handle, uint8_t* result) {
-    op_args_t args = {handle, 0, 0, 0, {0, 0}};
+    op_args_t args = {handle, 0, 0, 0, {0, 0}, 0};
     return staged_run(link, slot, command, send_handle_params, &args, FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 int mmce_fs_close_file(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_t* result) {
     return staged_close(link, slot, MMCE_FS_CLOSE_FILE, handle, result);
 }
 
-/* Only BUSY accepts a stream request. An immediate INTERNAL footer may be
-   retried, but exhausted retries must never fall through to an unrelated poll. */
+/* Only BUSY accepts a stream request (READ_AT may also start a stream right
+   away, handled by the read path). An immediate INTERNAL footer may be
+   retried, but exhausted retries must never fall through to an unrelated poll.
+   *open_status != 0: the transaction is still selected and that byte, a
+   BLOCK_READY, begins the stream. */
 /** @brief Start a stream and retry only a complete device INTERNAL rejection. */
 static int start_stream(const mc_link_t* link, unsigned slot, uint8_t command,
                         params_fn send_params, const op_args_t* args, uint8_t* result,
-                        int* pending) {
+                        int* pending, transaction_t* open, uint8_t* open_status) {
     *pending = 0;
+    if (open_status)
+        *open_status = 0;
     for (unsigned attempt = 0; attempt < MMCE_FS_POLL_LIMIT; ++attempt) {
         transaction_t transaction;
         uint8_t first = 0;
@@ -579,6 +646,12 @@ static int start_stream(const mc_link_t* link, unsigned slot, uint8_t command,
         if (first == MMCE_FS_STATUS_BUSY) {
             *pending = 1;
             return finish_transaction(&transaction);
+        }
+        if (first == MMCE_FS_STREAM_BLOCK_READY && open_status) {
+            *pending = 1;
+            *open = transaction;
+            *open_status = first;
+            return MMCE_FS_OK;
         }
         error = receive_frame(&transaction, FRAME_FOOTER, first, result, 0, &count);
         if (error)
@@ -712,15 +785,17 @@ static int receive_read_transfer(transaction_t* transaction, uint8_t status, rea
     return MMCE_FS_OK;
 }
 
-/** @brief Share bounded buffered and callback-based read framing. */
-static int read_file_impl(const mc_link_t* link, unsigned slot, uint8_t handle,
-                          uint8_t* data, uint32_t requested, mmce_fs_read_sink_t sink,
-                          void* sink_ctx, uint32_t* received, uint8_t* result) {
-    op_args_t args = {handle, 0, 0, requested, {0, 0}};
+/** @brief Share bounded buffered and callback-based read framing for
+ * READ_FILE, READ_AT and READ_SECTORS (identical block streams). */
+static int read_impl(const mc_link_t* link, unsigned slot, uint8_t command, params_fn send_params,
+                     const op_args_t* args, uint8_t* data, uint32_t requested,
+                     mmce_fs_read_sink_t sink, void* sink_ctx, uint32_t* received, uint8_t* result) {
     read_stream_t stream = {.data = data, .sink = sink, .sink_ctx = sink_ctx, .requested = requested};
     uint8_t local_result = MMCE_FS_RESULT_INTERNAL;
     unsigned idle_polls = 0;
     int pending;
+    transaction_t transaction;
+    uint8_t status = 0;
 
     if (received)
         *received = 0;
@@ -732,13 +807,17 @@ static int read_file_impl(const mc_link_t* link, unsigned slot, uint8_t handle,
     if (link && link->ticks32)
         stream.command_started = link->ticks32(link->ctx);
 #endif
-    int error = start_stream(link, slot, MMCE_FS_READ_FILE, send_read_params, &args, result, &pending);
+    int error = start_stream(link, slot, command, send_params, args, result, &pending,
+                             &transaction, command == MMCE_FS_READ_AT ? &status : 0);
     if (error || !pending)
         return error;
+    if (status == MMCE_FS_STREAM_BLOCK_READY) {
+        /* READ_AT served from the device's read-ahead ring: same transfer. */
+        error = receive_read_transfer(&transaction, status, &stream, result);
+        close_transaction(&transaction);
+    }
 
-    while (!stream.done) {
-        transaction_t transaction;
-        uint8_t status = 0;
+    while (!error && !stream.done) {
         error = poll_step(link, slot, &transaction, &status);
         if (error)
             break;
@@ -758,8 +837,6 @@ static int read_file_impl(const mc_link_t* link, unsigned slot, uint8_t handle,
         }
         error = receive_read_transfer(&transaction, status, &stream, result);
         close_transaction(&transaction);
-        if (error)
-            break;
     }
     if (received)
         *received = stream.total;
@@ -768,15 +845,30 @@ static int read_file_impl(const mc_link_t* link, unsigned slot, uint8_t handle,
 
 int mmce_fs_read_file(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_t* data,
                       uint32_t requested, uint32_t* received, uint8_t* result) {
-    return read_file_impl(link, slot, handle, data, requested, 0, 0, received, result);
+    op_args_t args = {handle, 0, 0, requested, {0, 0}, 0};
+    return read_impl(link, slot, MMCE_FS_READ_FILE, send_read_params, &args, data, requested,
+                     0, 0, received, result);
 }
 
 int mmce_fs_read_file_stream(const mc_link_t* link, unsigned slot, uint8_t handle,
                              uint8_t* scratch, uint32_t requested, mmce_fs_read_sink_t sink,
                              void* sink_ctx, uint32_t* received, uint8_t* result) {
+    op_args_t args = {handle, 0, 0, requested, {0, 0}, 0};
     if (!scratch || !sink)
         return MMCE_FS_ARGUMENT;
-    return read_file_impl(link, slot, handle, scratch, requested, sink, sink_ctx, received, result);
+    return read_impl(link, slot, MMCE_FS_READ_FILE, send_read_params, &args, scratch, requested,
+                     sink, sink_ctx, received, result);
+}
+
+int mmce_fs_read_at(const mc_link_t* link, unsigned slot, uint8_t handle, uint32_t offset,
+                    uint8_t* data, uint32_t requested, uint32_t* received, uint8_t* result) {
+    op_args_t args = {handle, 0, 0, offset, {0, 0}, requested};
+    if (received)
+        *received = 0;
+    if (requested > UINT32_MAX - offset)
+        return MMCE_FS_ARGUMENT;
+    return read_impl(link, slot, MMCE_FS_READ_AT, send_read_at_params, &args, data, requested,
+                     0, 0, received, result);
 }
 
 /** @brief Transmit one sequence-numbered write block without retrying its payload. */
@@ -810,7 +902,7 @@ static int send_write_block(transaction_t* transaction, const uint8_t* data,
 int mmce_fs_write_file(const mc_link_t* link, unsigned slot, uint8_t handle,
                        const uint8_t* data, uint32_t requested, uint32_t* written,
                        uint8_t* result) {
-    op_args_t args = {handle, 0, 0, requested, {0, 0}};
+    op_args_t args = {handle, 0, 0, requested, {0, 0}, 0};
     uint32_t total = 0;
     uint64_t footer_count = 0;
     uint16_t sequence = 0;
@@ -825,7 +917,7 @@ int mmce_fs_write_file(const mc_link_t* link, unsigned slot, uint8_t handle,
         result = &local_result;
     if ((!data && requested) || requested > MMCE_FS_MAX_WRITE_TRANSFER)
         return MMCE_FS_ARGUMENT;
-    int error = start_stream(link, slot, MMCE_FS_WRITE_FILE, send_stream_params, &args, result, &pending);
+    int error = start_stream(link, slot, MMCE_FS_WRITE_FILE, send_stream_params, &args, result, &pending, 0, 0);
     if (error || !pending)
         return error;
 
@@ -876,7 +968,7 @@ int mmce_fs_write_file(const mc_link_t* link, unsigned slot, uint8_t handle,
 
 int mmce_fs_seek_file(const mc_link_t* link, unsigned slot, uint8_t handle, int64_t offset,
                       uint8_t whence, uint64_t* position, uint8_t* result) {
-    op_args_t args = {handle, 0, whence, (uint64_t)offset, {0, 0}};
+    op_args_t args = {handle, 0, whence, (uint64_t)offset, {0, 0}, 0};
     int error = MMCE_FS_ARGUMENT;
     if (whence <= 2U && (whence != 0U || offset >= 0))
         error = staged_run(link, slot, MMCE_FS_SEEK_FILE, send_seek_params, &args,
@@ -887,30 +979,30 @@ int mmce_fs_seek_file(const mc_link_t* link, unsigned slot, uint8_t handle, int6
 }
 
 int mmce_fs_remove_file(const mc_link_t* link, unsigned slot, const char* path, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {path, 0}};
+    op_args_t args = {0, 0, 0, 0, {path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_REMOVE_FILE, send_path_params, &args,
                       FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 
 int mmce_fs_create_dir(const mc_link_t* link, unsigned slot, const char* path, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {path, 0}};
+    op_args_t args = {0, 0, 0, 0, {path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_CREATE_DIR, send_path_params, &args,
                       FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 
 int mmce_fs_remove_dir(const mc_link_t* link, unsigned slot, const char* path, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {path, 0}};
+    op_args_t args = {0, 0, 0, 0, {path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_REMOVE_DIR, send_path_params, &args,
                       FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 
 int mmce_fs_rename(const mc_link_t* link, unsigned slot, const char* source, const char* destination, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {source, destination}};
+    op_args_t args = {0, 0, 0, 0, {source, destination}, 0};
     return staged_run(link, slot, MMCE_FS_RENAME, send_rename_params, &args, FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 
 int mmce_fs_open_dir(const mc_link_t* link, unsigned slot, const char* path, uint8_t* handle, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {path, 0}};
+    op_args_t args = {0, 0, 0, 0, {path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_OPEN_DIR, send_open_dir_params, &args,
                       FRAME_OPEN, FRAME_OPEN, result, handle, 0);
 }
@@ -963,7 +1055,7 @@ static int receive_directory_entry(transaction_t* transaction, mmce_fs_dir_entry
 int mmce_fs_read_dir(const mc_link_t* link, unsigned slot, uint8_t handle,
                      mmce_fs_dir_entry_t* entry, char* name, uint16_t name_capacity,
                      uint8_t* result) {
-    op_args_t args = {handle, 0, 0, 0, {0, 0}};
+    op_args_t args = {handle, 0, 0, 0, {0, 0}, 0};
     int pending = 0;
     int error = MMCE_FS_OK;
 
@@ -1035,7 +1127,68 @@ int mmce_fs_read_dir(const mc_link_t* link, unsigned slot, uint8_t handle,
 }
 
 int mmce_fs_close_dir(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_t* result) {
-    op_args_t args = {handle, 0, 0, 0, {0, 0}};
+    op_args_t args = {handle, 0, 0, 0, {0, 0}, 0};
     return staged_run(link, slot, MMCE_FS_CLOSE_DIR, send_handle_params, &args,
                       FRAME_RESULT, FRAME_RESULT, result, 0, 0);
+}
+
+/* ---- Disc image extension (doc/ps1-mmce-disc.md) ---- */
+
+uint32_t mmce_fs_sector_size(mmce_fs_sector_format_t format) {
+    switch (format) {
+        case MMCE_FS_SECTOR_DATA: return 2048U;
+        case MMCE_FS_SECTOR_RAW_NOSYNC: return 2340U;
+        case MMCE_FS_SECTOR_RAW: return 2352U;
+        case MMCE_FS_SECTOR_FORM2: return 2328U;
+    }
+    return 0U;
+}
+
+int mmce_fs_open_disc(const mc_link_t* link, unsigned slot, const char* cue_path,
+                      uint8_t* handle, uint8_t* result) {
+    op_args_t args = {0, 0, 0, 0, {cue_path, 0}, 0};
+    return staged_run(link, slot, MMCE_FS_OPEN_DISC, send_path_params, &args,
+                      FRAME_OPEN, FRAME_OPEN, result, handle, 0);
+}
+
+int mmce_fs_close_disc(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_t* result) {
+    return staged_close(link, slot, MMCE_FS_CLOSE_DISC, handle, result);
+}
+
+int mmce_fs_get_toc(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_t track,
+                    mmce_fs_toc_t* toc, uint8_t* result) {
+    transaction_t transaction;
+    uint8_t bytes[7];
+    if (toc)
+        *toc = (mmce_fs_toc_t){0, 0, 0};
+    int error = begin_transaction(&transaction, link, slot, MMCE_FS_GET_TOC);
+    if (error)
+        return error;
+    error = send_zeroed(&transaction, handle);
+    if (!error)
+        error = send_zeroed(&transaction, track);
+    if (!error)
+        error = receive_block(&transaction, bytes, sizeof(bytes));
+    if (error) {
+        close_transaction(&transaction);
+        return error;
+    }
+    if (result)
+        *result = bytes[0];
+    if (toc && bytes[0] == MMCE_FS_RESULT_OK)
+        *toc = (mmce_fs_toc_t){bytes[1], bytes[2], be32(bytes + 3)};
+    return finish_transaction(&transaction);
+}
+
+int mmce_fs_read_sectors(const mc_link_t* link, unsigned slot, uint8_t handle, uint32_t lba,
+                         uint16_t count, mmce_fs_sector_format_t format, uint8_t* data,
+                         uint32_t* received, uint8_t* result) {
+    op_args_t args = {handle, (uint8_t)format, 0, lba, {0, 0}, count};
+    uint32_t size = mmce_fs_sector_size(format);
+    if (received)
+        *received = 0;
+    if (!size || !count || !data || (uint32_t)count > MMCE_FS_MAX_READ_REQUEST / size)
+        return MMCE_FS_ARGUMENT;
+    return read_impl(link, slot, MMCE_FS_READ_SECTORS, send_read_sectors_params, &args, data,
+                     (uint32_t)count * size, 0, 0, received, result);
 }

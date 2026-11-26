@@ -69,9 +69,12 @@ sector address echoes and XOR checksum, and publish failure-byte diagnostics.
 Normal writes protect sector zero; raw writes deliberately permit it. Writes do
 not perform hidden readback or retries. Directory utilities are hardware-free.
 
-`mmce/mmce.c` owns commands `20` ping, `21` game ID, `22/23` channel changes,
-`24/25` card changes, `26` card name, `27` reset, and `42` bulk card read. These are
-separate from Sony card commands and from command `28` filesystem framing.
+`mmce/mmce.c` owns commands `20` ping, `21` game ID, `22/23` previous/next
+channel, `24/25` previous/next card, `26` card name, `27` reset, and `42` bulk
+card read ([ps1-mmce-control.md](ps1-mmce-control.md)). These are separate from
+Sony card commands and from command `28` filesystem framing. The numbering
+follows the PS1 Game ID transmission specification and the sd2psXtd firmware;
+reply shapes of older firmware are accepted (see the control document).
 
 ## Raw filesystem layer
 
@@ -87,6 +90,20 @@ a validated device footer's accepted prefix, never merely transmitted bytes.
 On an interrupted write the current request's acceptance is unknown: the SDK
 returns zero for that request and does not imply zero side effects. High-level
 multi-request writes retain counts from earlier confirmed requests.
+
+Extensions share the same framing code. READ_FILE, READ_AT and READ_SECTORS use
+one stream reader (`read_impl`); READ_AT additionally accepts a first block in
+the request selection. The disc calls reuse the staged open/close helpers, and
+GET_TOC is a single selection. An extension the device lacks is detected at the
+reserved header byte (`FF`) and returned as `MMCE_FS_UNSUPPORTED` before any
+parameter is sent, so it never leaves a stage behind. The fast ACK request is a
+per-slot flag that only changes the reserved byte's value at reloads <= 0x20.
+
+For non-blocking hosts (for example a resident running inside a game) a custom
+bus may decline a selection by returning `MMCE_FS_BUSY` from `select`; every call
+then returns that value without touching the bus. `mmce_fs_abort_step()` is one
+ABORT selection that returns 1 while the device is still busy, so recovery can
+be spread over several frames.
 
 Directory names are fully consumed even if the caller buffer is too small.
 Exact-capacity NUL-terminated output is accepted; `name_length` excludes NUL.
@@ -158,7 +175,8 @@ standalone mocks; `PS1_MMCE_SANITIZERS` instruments libraries as well as tests.
 `PS1_MMCE_LTO` is opt-in. Use matching compiler/plugin tooling for LTO archives.
 The optional private loader target omits diagnostic timing collection only.
 
-Tests exercise packet scripts, 64-bit seeks and large directory sizes, short
+Tests exercise packet scripts (including fast ACK, unsupported extensions,
+busy buses, READ_AT hits/misses/EOF and every disc command), 64-bit seeks and large directory sizes, short
 read/write results, exact-capacity names, invalid capabilities, configuration,
 position-preserving failover and real archive linkage. MCTest adds adversarial
 register-model/timer/pipeline tests, application benchmark recovery, EXE artifact

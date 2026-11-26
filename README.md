@@ -1,64 +1,144 @@
 # ps1-mmce
 
-Freestanding C libraries for PlayStation SIO0, standard memory cards and MMCE
-devices, plus the **PS1 MMCE FS protocol 1.0** specification. The protocol supports
-native 64-bit seeks and file sizes, staged file/directory access, and bounded
-recovery. The implementation is extracted from the hardware-tested MCTest tool.
+**The reference client library and protocol specification for MMCE devices on the original PlayStation.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![C11, freestanding](https://img.shields.io/badge/C11-freestanding-informational)
+![Target: PlayStation (MIPS-I)](https://img.shields.io/badge/target-PlayStation%20(MIPS--I)-lightgrey)
+![Protocol: MFS1 1.0 + extensions](https://img.shields.io/badge/protocol-MFS1%201.0%20%2B%20extensions-success)
+
+MMCE (Multipurpose Memory Card Emulator) devices such as the
+[sd2psXtd](https://github.com/sd2psXtd/firmware) sit in a memory card slot and
+expose their SD card to the console. This repository is the sd2psXtd project's
+reference implementation of the PS1 side: freestanding C libraries that
+homebrew, loaders and tools can link directly, and the byte-level
+specification that devices and clients implement.
+
+No BIOS card driver, allocator, GPU code or third-party PS1 SDK is required.
+
+## Features
+
+- **Files and directories on the SD card**: open, read, write, seek (64-bit),
+  rename, remove and list, through the staged **MMCE FS** protocol (command `0x28`,
+  magic `MFS1`). Long storage operations never stall the bus: the device answers
+  BUSY and the client polls.
+- **CD images**: mount a CUE sheet and read sectors by disc LBA in all CD
+  formats (2048 / 2340 / 2352 / 2328 bytes); the device does the CUE/BIN mapping.
+- **Positionless reads (READ_AT)**: one transaction instead of seek + read, served
+  from the device's read-ahead ring.
+- **Speed**: per-slot payload rate (up to reload `0x12`), pipelined payload
+  reception and the device's fast ACK mode, plus calibration helpers.
+- **Robustness**: bounded waits everywhere, explicit recovery (ABORT), position-
+  preserving read failover in the stateful layer, and feature probing that never
+  leaves a stage behind on older firmware.
+- **Game ID transmission**: tell the device which game is running so it can
+  switch to that game's memory card ([PS1 Game ID transmission](https://gitlab.com/chriz2600/ps1-game-id-transmission)),
+  including a `SYSTEM.CNF` helper; plus ping, channel/card switching and reset.
+- **Classic memory cards**: Sony sector read/write/ID and directory helpers.
+
+## Quick start
+
+```c
+#include "mmce/mmce.h"
+#include "sio/sio.h"
+#include "util/time.h"
+
+util_time_init();                       /* timer 2 at CPU/8 */
+sio_init();
+const sio_bus_t *bus = sio_bus_default();
+
+mcfs_t fs;
+mcfs_file_t file;
+uint32_t received;
+if (!mcfs_init(&fs, bus, 0) &&          /* slot 0 = memory card port 1 */
+    !mcfs_open(&fs, "GAMES/DATA.BIN", MMCE_FS_OPEN_READ, &file)) {
+    mcfs_read(&fs, &file, buffer, size, &received);
+    mcfs_close(&fs, &file);
+}
+```
+
+Reading a CD image by sector:
+
+```c
+uint8_t disc, result;
+mmce_fs_toc_t toc;
+mmce_fs_open_disc(bus, 0, "PS1-Games/Game.cue", &disc, &result);
+mmce_fs_get_toc(bus, 0, disc, 0, &toc, &result);         /* first/last track, lead-out */
+mmce_fs_read_sectors(bus, 0, disc, 16, 1, MMCE_FS_SECTOR_DATA, sector, &received, &result);
+mmce_fs_close_disc(bus, 0, disc, &result);
+```
+
+Announcing the running game (the device may switch to its memory card):
+
+```c
+char id[MMCE_GAME_ID_MAX + 1];
+if (!mmce_game_id_from_cnf(system_cnf_text, id, sizeof id))   /* "cdrom:\SLUS_000.03;1" */
+    mmce_set_game_id(bus, 0, id);
+```
+
+Complete, compiled versions of these examples, including READ_AT with a
+fallback for older firmware and the fast transfer settings, are in
+[`examples/quickstart/quickstart.c`](examples/quickstart/quickstart.c).
 
 ## Libraries
 
-| CMake target | Public entry header | Use |
+| CMake target | Public headers | Purpose |
 |---|---|---|
-| `PSX::Util` | `util/time.h`, `util/calibration.h` | CPU/8 timer, delays, calibration search |
-| `PSX::SIO` | `sio/sio.h`, `sio/transport.h` | Registers/rates, byte/buffer I/O, shared two-byte engine |
-| `PSX::Card` | `card/card.h` | Sony sector read/write/ID and directory-chain utilities |
-| `PSX::MMCE` | `mmce/mmce.h` | MMCE controls, raw MFS commands and stateful filesystem |
+| `PSX::Util` | `util/time.h`, `util/calibration.h` | Timer-2 time base, delays, rate calibration search |
+| `PSX::SIO` | `sio/sio.h`, `sio/transport.h` | SIO0 registers and rates, byte/block I/O, the default bus |
+| `PSX::Card` | `card/card.h` | Sony memory card sectors, IDs and directory chains |
+| `PSX::MMCE` | `mmce/mmce.h` (includes `mmce_fs.h`, `mcfs.h`) | MMCE controls, raw MMCE FS commands, stateful filesystem |
 
-Use this SDK for homebrew card tools, SD-backed applications, loaders or protocol
-diagnostics. It needs no BIOS card driver, allocator, GPU or third-party PS1 SDK.
-Libraries are synchronous; the application owns SIO0/CPU IRQ arbitration and
-reserves timer 2. Header APIs include Doxygen contracts and ownership notes.
+Two API levels are available for MMCE storage:
 
-## Documentation
+- **`mcfs_*`** (stateful): validates the device's capabilities, applies optional
+  speed settings from `.mmceps1/config.ini`, tracks file positions and recovers
+  failed reads automatically. Use this unless you need precise control.
+- **`mmce_fs_*`** (raw): one function per protocol command, including the disc
+  image and READ_AT extensions. Returns 0 when the exchange itself succeeded and
+  reports the device's result separately, so callers decide how to react.
 
-* [PS1 MMCE FS protocol](doc/ps1-mmce-fs.md): complete byte-level **1.0 / 0x0100**
-  contract, parameters, results, stream stages, ACK and recovery rules, and a
-  protocol-only comparison with the PS2 MMCE reference.
-* [Implementation guide](doc/impl.md): source map, shared engine, configuration,
-  error/count semantics, firmware integration and test strategy.
+All calls are synchronous and allocation-free. Headers document every contract
+(Doxygen: `doxygen Doxyfile`).
 
-The device firmware and host must both implement this specification. The device
-firmware is maintained in sd2psx; this repository contains the PS1 client libraries.
+## Protocol documentation
 
-## Build and test
+| Document | Content |
+|---|---|
+| [MMCE FS protocol](doc/ps1-mmce-fs.md) | Byte-level specification of protocol 1.0 (`0x0100`): framing, ACK rules, every command, recovery; plus the READ_AT and fast ACK extensions |
+| [Disc image extension](doc/ps1-mmce-disc.md) | OPEN_DISC, GET_TOC, READ_SECTORS, CLOSE_DISC: CUE support, addressing, sector formats |
+| [Control commands](doc/ps1-mmce-control.md) | Ping, game ID transmission, channel/card switching, card name, reset (commands `0x20`–`0x27`) |
+| [Implementation guide](doc/impl.md) | Source map, transfer engine, error semantics, firmware integration, test strategy |
 
-```sh
-cmake -S . -B build/host -DPS1_MMCE_BUILD_TESTS=ON -DPS1_MMCE_SANITIZERS=ON
-cmake --build build/host
-ctest --test-dir build/host --output-on-failure
-```
+The specification is normative for both sides. The device reference implementation
+is the sd2psXtd firmware (`src/ps1/mmce/`).
 
-For MIPS-I archives using `mipsel-linux-gnu-gcc`:
+## Device compatibility
 
-```sh
-cmake -S . -B build/ps1 -DCMAKE_TOOLCHAIN_FILE=cmake/ps1-toolchain.cmake \
-  -DPS1_MMCE_BUILD_TESTS=OFF
-cmake --build build/ps1
-```
+The 1.0 command set works with every MMCE FS device. The extensions are probed
+by use: a device without one rejects it at the header, and the library returns
+`MMCE_FS_UNSUPPORTED` without side effects, so you can fall back (for example
+READ_AT → SEEK_FILE + READ_FILE). The fast ACK request needs no probing; firmware
+without it ignores the request.
 
-Optional LTO: `-DPS1_MMCE_LTO=ON`. Build tests/sanitizers on the host, not the PS1.
-Generate API documentation with `doxygen Doxyfile` when Doxygen is available.
+| Feature | Commands | Library API |
+|---|---|---|
+| Control and game ID | `0x20`–`0x27` | `mmce_control_command`, `mmce_set_game_id`, `mmce_get_card_name` |
+| MMCE FS 1.0 | `0x00`–`0x0E` | `mmce_fs_*`, `mcfs_*` |
+| Disc images | `0x10`–`0x13` | `mmce_fs_open_disc`, `_get_toc`, `_read_sectors`, `_close_disc` |
+| READ_AT | `0x14` | `mmce_fs_read_at` |
+| Fast ACK | reserved header byte `0xA5` | `mmce_fs_set_fast_ack` |
 
-## Consume the libraries
+## Integrating the library
 
-With a source checkout:
+**CMake, from a source checkout:**
 
 ```cmake
 add_subdirectory(path/to/ps1-mmce)
-target_link_libraries(my_app PRIVATE PSX::Card PSX::MMCE)
+target_link_libraries(my_app PRIVATE PSX::MMCE)
 ```
 
-Install a non-sanitized build for downstream applications:
+**CMake, installed package:**
 
 ```sh
 cmake -S . -B build/install -DPS1_MMCE_BUILD_TESTS=OFF
@@ -67,61 +147,71 @@ cmake --install build/install --prefix /path/to/sdk
 ```
 
 ```cmake
-find_package(ps1-mmce 1.0 CONFIG REQUIRED)
+find_package(ps1-mmce 1.1 CONFIG REQUIRED)   # CMAKE_PREFIX_PATH=/path/to/sdk
 target_link_libraries(my_app PRIVATE PSX::MMCE)
 ```
 
-Set `CMAKE_PREFIX_PATH` to the install prefix. Targets propagate public include
-paths and dependencies. Application startup/linker scripts remain application-owned.
+**Any other build system:** add `src/` to the include path and compile the
+sources you need (`src/util/time.c`, `src/sio/sio.c`, `src/sio/transport.c`,
+`src/mmce/mmce.c`, `src/mmce/mmce_fs.c`; `mcfs.c` and `config.c` for the
+stateful layer; `src/card/*.c` for Sony cards). They compile with GCC and Clang
+for MIPS-I, e.g. `--target=mipsel-none-elf -march=mips1 -ffreestanding`.
+Startup code and linker scripts remain yours.
 
-The `examples/consumer` program verifies the installed package without accessing
-hardware:
+### Rules for applications
+
+- Call `util_time_init()` and `sio_init()` once before any bus traffic. The
+  library owns timer 2 (CPU/8).
+- One owner at a time: keep the BIOS card driver and controller polling off the
+  bus while a call runs. The library does not mask interrupts or arbitrate SIO0.
+- Every call ends with the device deselected, also on errors. After a negative
+  return in the middle of a stream, call `mmce_fs_abort()` before the next request.
+- Writes are never retried automatically: storage side effects may have occurred.
+- Custom transports implement `sio_bus_t` (`sio/transport.h`); a non-blocking
+  host may decline a selection with `MMCE_FS_BUSY` and retry later.
+
+## Building and testing
+
+Host tests (scripted device models, ASan/UBSan):
 
 ```sh
-cmake -S examples/consumer -B build/consumer -DCMAKE_PREFIX_PATH=/path/to/sdk
-cmake --build build/consumer
-./build/consumer/consumer
+cmake -S . -B build/host -DPS1_MMCE_BUILD_TESTS=ON -DPS1_MMCE_SANITIZERS=ON
+cmake --build build/host
+ctest --test-dir build/host --output-on-failure
 ```
 
-## Example
+MIPS-I archives with `mipsel-linux-gnu-gcc` (optional LTO: `-DPS1_MMCE_LTO=ON`):
 
-```c
-#include "sio/sio.h"
-#include "sio/transport.h"
-#include "util/time.h"
-#include "card/card.h"
-#include "mmce/mmce.h"
-
-int read_example(void) {
-    const sio_bus_t *bus;
-    mcfs_t fs;
-    mcfs_file_t file;
-    uint8_t sector[MC_SECTOR_SIZE];
-    int error;
-
-    util_time_init();
-    sio_init();
-    bus = sio_bus_default();
-    error = mc_card_read(bus, 0, 1, sector);
-    if (!error)
-        error = mcfs_init(&fs, bus, 0);
-    if (!error)
-        error = mcfs_open(&fs, "BOOT.EXE", MMCE_FS_OPEN_READ, &file);
-    if (!error)
-        error = mcfs_close(&fs, &file);
-    return error;
-}
+```sh
+cmake -S . -B build/ps1 -DCMAKE_TOOLCHAIN_FILE=cmake/ps1-toolchain.cmake -DPS1_MMCE_BUILD_TESTS=OFF
+cmake --build build/ps1
 ```
 
-The caller must exclude concurrent BIOS/controller activity. `mcfs_init()` loads
-optional `.mmceps1/config.ini` and enables read recovery; `mcfs_init_raw()` keeps
-explicit policies and one-attempt reads for diagnostics. No write is automatically
-replayed. Raw protocol errors and device results are separate; `mcfs_*` returns
-negative client errors or positive device results (including EOF).
+The tests cover framing, polling, block sequencing, short reads and writes,
+64-bit seeks, directory edge cases, configuration, read failover, every
+extension command, unsupported-feature probing and busy transports. The README
+examples are compiled with the tests. `examples/consumer` checks an installed
+package. Real-hardware timing is verified separately on consoles with sd2psXtd
+devices.
 
-## Provenance and license
+## Versioning
 
-MIT; see [LICENSE](LICENSE). Libraries and tests originate in the PS1 MC/MMCE
-tester working tree. MCTest retains its application, profiling adapter and boot
-image tools and consumes this repository's single implementation. External
-protocol references are cited in the specification; no PS2 firmware is copied.
+Library versions follow semantic versioning (`PROJECT_VERSION` in `CMakeLists.txt`;
+the CMake package is compatible within a major version). The wire protocol has
+its own version, reported by GET_CAPABILITIES (`0x0100` = 1.0). Extensions are
+added without changing existing commands or frames.
+
+## Contributing
+
+Protocol changes start in the specification (`doc/`) together with a conformance
+test, and need the device side to be implemented in the firmware. Keep the
+libraries freestanding, allocation-free and bounded in time; build the host tests
+with sanitizers before submitting.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 sd2psXtd.
+
+The libraries originate in the PS1 memory card and MMCE tester (MCTest), which
+consumes this repository as its single implementation. External protocol
+references are cited in the specification; no PS2 firmware code is included.

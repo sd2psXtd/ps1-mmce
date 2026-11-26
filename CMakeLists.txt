@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ps1_mmce VERSION 1.0.0 LANGUAGES C)
+project(ps1_mmce VERSION 1.1.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -79,8 +79,13 @@ if(PS1_MMCE_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     sdk_test(mmce_fs_test tests/mmce_fs_test.c src/mmce/mmce_fs.c)
     sdk_test(mcfs_test tests/mcfs_test.c src/mmce/mcfs.c src/mmce/mmce_fs.c src/mmce/config.c)
     sdk_test(mmce_policy_test tests/mmce_policy_test.c src/mmce/mcfs.c src/mmce/config.c)
+    sdk_test(mmce_control_test tests/mmce_control_test.c src/mmce/mmce.c)
     sdk_test(sdk_test tests/sdk_test.c)
     target_link_libraries(sdk_test PRIVATE PSX::Card PSX::MMCE)
+    # README examples: compiled and linked against the libraries, never run.
+    add_library(quickstart_example OBJECT examples/quickstart/quickstart.c)
+    target_link_libraries(quickstart_example PRIVATE PSX::MMCE)
+    target_compile_options(quickstart_example PRIVATE -Wall -Wextra -Werror)
 endif()
 
 install(TARGETS psx_util psx_sio psx_card psx_mmce EXPORT ps1-mmce-targets

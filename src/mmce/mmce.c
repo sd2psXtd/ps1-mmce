@@ -22,24 +22,29 @@ static void begin(sio_transaction_t *packet, const sio_bus_t *bus,
     (void)sio_transaction_byte(packet, command, true);
 }
 
+/* Reply shapes after 81 cmd 00: ping and the switch commands answer
+   00 status FF (status 27 / 20). Some descriptions give the switch commands
+   a short form (20 FF) and the reset command 00 FF; sd2psXtd answers reset
+   with 00 00 FF (older firmware 00 20 FF). All of these are accepted. */
 int mmce_control_command(const sio_bus_t *bus, unsigned slot, uint8_t command) {
     sio_transaction_t packet;
     uint8_t reply;
     uint8_t status;
     bool valid_command = command == MMCE_PING || command == MMCE_RESET ||
-                         (command >= MMCE_NEXT_CHANNEL && command <= MMCE_PREVIOUS_CARD);
+                         (command >= MMCE_PREVIOUS_CHANNEL && command <= MMCE_NEXT_CARD);
     int result = MMCE_ARGUMENT;
 
     if (sio_bus_valid(bus) && slot < 2 && valid_command) {
         begin(&packet, bus, slot, command);
         (void)sio_transaction_byte(&packet, 0, true);
         reply = sio_transaction_byte(&packet, 0, true);
-        if (command == MMCE_NEXT_CARD && reply == 0x20) {
+        if (command != MMCE_PING && command != MMCE_RESET && reply == 0x20) {
             expect(&packet, 0xff, false, MMCE_REPLY);
         } else if (command == MMCE_RESET) {
             reply = sio_transaction_byte(&packet, 0, false);
-            if (!packet.error && reply == 0x20 && bus->wait_us) {
-                bus->wait_us(bus->ctx, 200);
+            if (!packet.error && (reply == 0x00 || reply == 0x20)) {
+                if (bus->wait_us)
+                    bus->wait_us(bus->ctx, 200);
                 expect(&packet, 0xff, false, MMCE_REPLY);
             } else if (!packet.error && reply != 0xff) {
                 packet.error = MMCE_REPLY;
@@ -65,13 +70,13 @@ int mmce_set_game_id(const sio_bus_t *bus, unsigned slot, const char *id) {
     int result = MMCE_ARGUMENT;
 
     if (id) {
-        while (length < 254 && id[length])
+        while (length <= MMCE_GAME_ID_MAX && id[length])
             ++length;
     }
-    if (sio_bus_valid(bus) && slot < 2 && length && length < 254) {
+    if (sio_bus_valid(bus) && slot < 2 && length && length <= MMCE_GAME_ID_MAX) {
         ++length;
         previous = (uint8_t)length;
-        begin(&packet, bus, slot, 0x21);
+        begin(&packet, bus, slot, MMCE_SET_GAME_ID);
         (void)sio_transaction_byte(&packet, 0, true);
         (void)sio_transaction_byte(&packet, previous, true);
         for (i = 0; i < length && !packet.error; ++i) {
@@ -87,6 +92,46 @@ int mmce_set_game_id(const sio_bus_t *bus, unsigned slot, const char *id) {
     return result;
 }
 
+static char upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
+
+int mmce_game_id_from_cnf(const char *cnf, char *out, unsigned capacity) {
+    if (!out || !capacity)
+        return MMCE_ARGUMENT;
+    out[0] = 0;
+    for (const char *line = cnf; line && *line;) {
+        const char *p = line, *end = line;
+        while (*end && *end != '\r' && *end != '\n')
+            ++end;
+        while (p < end && (*p == ' ' || *p == '\t'))
+            ++p;
+        if (end - p > 4 && upper(p[0]) == 'B' && upper(p[1]) == 'O' && upper(p[2]) == 'O' &&
+            upper(p[3]) == 'T' && (p[4] == ' ' || p[4] == '\t' || p[4] == '=')) {
+            p += 4;
+            while (p < end && (*p == ' ' || *p == '\t'))
+                ++p;
+            if (p < end && *p == '=') {
+                const char *tail = end;
+                ++p;
+                while (p < end && (*p == ' ' || *p == '\t'))
+                    ++p;
+                while (tail > p && (tail[-1] == ' ' || tail[-1] == '\t'))
+                    --tail;
+                unsigned n = (unsigned)(tail - p);
+                if (!n || n > MMCE_GAME_ID_MAX || n >= capacity)
+                    return MMCE_ARGUMENT;
+                for (unsigned i = 0; i < n; ++i)
+                    out[i] = p[i];
+                out[n] = 0;
+                return MMCE_OK;
+            }
+        }
+        line = end;
+        while (*line == '\r' || *line == '\n')
+            ++line;
+    }
+    return MMCE_ARGUMENT;
+}
+
 int mmce_get_card_name(const sio_bus_t *bus, unsigned slot, char out[64]) {
     sio_transaction_t packet;
     uint8_t length;
@@ -97,7 +142,7 @@ int mmce_get_card_name(const sio_bus_t *bus, unsigned slot, char out[64]) {
     if (out)
         out[0] = 0;
     if (sio_bus_valid(bus) && slot < 2 && out) {
-        begin(&packet, bus, slot, 0x26);
+        begin(&packet, bus, slot, MMCE_GET_CARD_NAME);
         (void)sio_transaction_byte(&packet, 0, true);
         length = sio_transaction_byte(&packet, 0, true);
         if (!packet.error && (!length || length == 255))

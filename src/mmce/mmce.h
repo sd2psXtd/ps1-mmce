@@ -14,14 +14,25 @@
  * Control/bulk commands select at standard speed and always release selection
  * after a successful select, including protocol/transport failure.
  */
+/**
+ * Memory-card-bus control commands (address 0x81), as specified by the PS1
+ * game ID transmission protocol (https://gitlab.com/chriz2600/ps1-game-id-transmission)
+ * and implemented by sd2psXtd and MemCard PRO devices.
+ */
 typedef enum {
-    MMCE_PING = 0x20, /**< Check MMCE presence. */
-    MMCE_NEXT_CHANNEL = 0x22,
-    MMCE_PREVIOUS_CHANNEL = 0x23,
-    MMCE_NEXT_CARD = 0x24,
-    MMCE_PREVIOUS_CARD = 0x25,
-    MMCE_RESET = 0x27
+    MMCE_PING = 0x20,             /**< Presence check; the device answers 0x27. */
+    MMCE_SET_GAME_ID = 0x21,      /**< Game ID transmission; see mmce_set_game_id(). */
+    MMCE_PREVIOUS_CHANNEL = 0x22, /**< Switch to the previous channel of the current card. */
+    MMCE_NEXT_CHANNEL = 0x23,     /**< Switch to the next channel. */
+    MMCE_PREVIOUS_CARD = 0x24,    /**< Switch to the previous card (index). */
+    MMCE_NEXT_CARD = 0x25,        /**< Switch to the next card (index). */
+    MMCE_GET_CARD_NAME = 0x26,    /**< Name of the current card; see mmce_get_card_name(). */
+    MMCE_RESET = 0x27             /**< Console reset signal (e.g. back to the boot card). */
 } mmce_command_t;
+
+/** @brief Longest game ID mmce_set_game_id() sends, excluding the NUL: a
+ * game ID frame is at most 256 bytes (4 header bytes + length incl. NUL). */
+#define MMCE_GAME_ID_MAX 251U
 
 /** @brief Control errors; filesystem APIs use their own MMCE_FS_* domain. */
 enum {
@@ -41,11 +52,27 @@ enum {
  */
 int mmce_control_command(const sio_bus_t *bus, unsigned slot, uint8_t command);
 /**
- * @brief Send command 0x21 with a NUL-terminated game identifier and check echo.
- * @param id Required nonempty string, at most 253 bytes excluding NUL.
+ * @brief Transmit the running game's ID (command 0x21) and check the echo.
+ * @param id The full boot path from SYSTEM.CNF including the mount prefix,
+ * e.g. "cdrom:\\SLUS_000.03;1" (mmce_game_id_from_cnf() extracts it). Devices
+ * derive the title ID themselves and may switch to that game's card.
+ * At most MMCE_GAME_ID_MAX characters, nonempty.
  * @return MMCE_OK or a negative control error; invalid inputs perform no I/O.
+ * @note Wire format: 81 21 00 len data..., len = strlen + 1 (the NUL is sent);
+ * the device answers each data byte with the previous one. Bus sniffers
+ * (e.g. PS1Digital) read the same frame without answering; a sender that also
+ * targets them should ignore the MMCE_REPLY/MMCE_ACK result.
  */
 int mmce_set_game_id(const sio_bus_t *bus, unsigned slot, const char *id);
+/**
+ * @brief Extract the game ID (the BOOT value) from SYSTEM.CNF text.
+ * @param cnf NUL-terminated SYSTEM.CNF contents.
+ * @param[out] out Receives the value as written, e.g. "cdrom:\\SLUS_000.03;1".
+ * @param capacity Size of out; MMCE_GAME_ID_MAX + 1 always suffices.
+ * @return MMCE_OK, or MMCE_ARGUMENT when there is no BOOT line or the value is
+ * empty or does not fit (out is then an empty string).
+ */
+int mmce_game_id_from_cnf(const char *cnf, char *out, unsigned capacity);
 /**
  * @brief Read current card name with command 0x26.
  * @param[out] out Required 64-byte buffer; terminated even on partial failure.

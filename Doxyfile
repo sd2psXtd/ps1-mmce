@@ -1,5 +1,5 @@
 PROJECT_NAME = "PS1 MMCE SDK"
-PROJECT_NUMBER = 1.0.0
+PROJECT_NUMBER = 1.1.0
 OUTPUT_DIRECTORY = build/doxygen
 INPUT = src doc README.md
 FILE_PATTERNS = *.h *.c *.inc *.md
