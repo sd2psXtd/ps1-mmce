@@ -802,7 +802,23 @@ static int receive_read_transfer(transaction_t* transaction, uint8_t status, rea
 static int read_impl(const mc_link_t* link, unsigned slot, uint8_t command, params_fn send_params,
                      const op_args_t* args, uint8_t* data, uint32_t requested,
                      mmce_fs_read_sink_t sink, void* sink_ctx, uint32_t* received, uint8_t* result) {
-    read_stream_t stream = {.data = data, .sink = sink, .sink_ctx = sink_ctx, .requested = requested};
+    read_stream_t stream;
+    /* Field by field: an aggregate initializer of this size becomes a memset
+       call, which freestanding consumers need not provide. */
+    stream.data = data;
+    stream.sink = sink;
+    stream.sink_ctx = sink_ctx;
+    stream.requested = requested;
+    stream.total = 0;
+    stream.sequence = 0;
+    stream.done = 0;
+    stream.repoll_pending = 0;
+#ifndef MC_LINK_LOADER
+    stream.command_started = 0;
+    stream.boundary_started = 0;
+    stream.sink_gap_ticks = 0;
+    stream.boundary_pending = 0;
+#endif
     uint8_t local_result = MMCE_FS_RESULT_INTERNAL;
     unsigned idle_polls = 0;
     int pending;
