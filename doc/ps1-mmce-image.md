@@ -5,12 +5,10 @@ incompatibly; version 1 images are what this document describes). Implemented in
 
 * the host tool `tools/mmce_disc.py` (pack, unpack, verify, info, put, get)
   with the test `tests/mmce_disc_test.py`;
-* the PCSX-Redux MMCE device model (image mount, blob views);
-* the client call `mmce_fs_open_disc_blob` in `mmce/mmce_fs.h`;
-* the patcher_v2 launcher;
-* the sd2psx firmware (host test
-  `tests/ps1/mmce_image/run.sh`); patcher_v2 has run games from images on a
-  real console.
+* the client calls `mmce_fs_open_disc` and `mmce_fs_open_disc_blob` in
+  `mmce/mmce_fs.h`;
+* the sd2psXtd firmware (device side; host test
+  `tests/ps1/mmce_image/run.sh`).
 
 OPEN_DISC accepts only this image; a CUE sheet is UNSUPPORTED. The image is the
 disc that [ps1-mmce-disc.md](ps1-mmce-disc.md) serves, and it adds one
@@ -18,19 +16,18 @@ subcommand (`16`, OPEN_DISC_BLOB).
 
 ## 1. Purpose
 
-Before this format, a game on the card was a directory of files that the
-device and the patcher had to keep in step:
+A CD on an SD card is usually a directory of files that the device has to
+keep in step:
 
-| File | Used by |
+| File | Used for |
 |---|---|
-| `<name>.cue` | device: track map (OPEN_DISC) |
-| one or more `<name> (Track n).bin` | device: sector data |
-| `<name>.sbi` / `.lsd` (LibCrypt discs) | device: GET_SUBQ table |
-| `GAME.PV2`, `GAME.PVI` | patcher: module pack and its index |
+| `<name>.cue` | track map |
+| one or more `<name> (Track n).bin` | sector data |
+| `<name>.sbi` / `.lsd` (LibCrypt discs) | subchannel overrides |
 
-A running patched game held three of the device's four file handles (disc,
-data-track BIN, pack). While installing it also held the payload file, so
-all four were in use.
+Each of them costs a file handle, and the device needs a text parser and a
+per-track file lookup. A client that wants to store data of its own next to
+the disc needs yet more files and handles.
 
 An `.mmcd` file holds all of it:
 
@@ -39,13 +36,12 @@ An `.mmcd` file holds all of it:
   device.
 * **Binary tables.** The TOC and the subchannel Q overrides are binary
   tables in the header.
-* **Tagged blobs.** Extra data (the patcher's pack, its index, the game ID)
-  are tagged blobs. A blob can be added or replaced without touching the
+* **Tagged blobs.** Extra data (the game ID, the title and anything a
+  client wants to keep with the disc) are tagged blobs. A blob can be added or replaced without touching the
   sector data, and power loss cannot damage the image.
 * **Uncompressed.** READ_SECTORS stays one seek and one read.
-* **One handle.** A running game holds one handle, the disc. The patcher
-  reaches its blobs and the raw sectors through *views*, which take no file
-  handle.
+* **One handle.** A client holds one handle, the disc, and reaches the
+  blobs and the raw sectors through *views*, which take no file handle.
 
 ## 2. File layout
 
@@ -175,8 +171,6 @@ implemented).
 
 | Tag | Written by | Content |
 |---|---|---|
-| `PV2P` | patcher (launcher or offline) | patcher_v2 module pack (was `GAME.PV2`), including its swap area |
-| `PV2I` | patcher | index of the pack (was `GAME.PVI`) |
 | `GMID` | host tool | boot file name from SYSTEM.CNF, as the game ID (`SLUS_005.94`) |
 | `NAME` | host tool | display title, UTF-8 (default: the CUE's stem) |
 | `CUE ` | host tool | the original CUE text, for exact extraction |
@@ -184,8 +178,10 @@ implemented).
 | `SBI ` / `LSD ` | host tool | the original subchannel file, for exact extraction |
 | `SECT` | — | **virtual**, never stored: the sector data as a blob (§3.2) |
 
-Tags are four ASCII characters, padded with spaces. Tags starting with
-`X` are free for experiments.
+Tags are four ASCII characters, padded with spaces. The tags above are defined
+by this document. Clients store their own data under any other tag; tags
+starting with `X` are never assigned here. A client should choose a tag unlikely
+to collide with another client's.
 
 ## 3. Device behaviour
 
@@ -249,15 +245,14 @@ GET_TOC and the other disc commands reject a view with BAD_HANDLE.
   gets ACCESS. On FAT/exFAT each open file object writes its own idea of
   the file size back when it is flushed, so two writers could truncate each
   other's data.
-* Update is for data whose loss is harmless, such as the patcher's swap
-  area inside `PV2P`. Until CLOSE_FILE, the stored CRC no longer matches,
+* Update is for data whose loss is harmless, such as a client's scratch area
+  inside one of its own blobs. Until CLOSE_FILE, the stored CRC no longer matches,
   and `verify` reports the blob as modified.
 
 **`SECT`** is the sector data itself: offset 0 is LBA 0, with `sector_size`
 bytes per sector and size `sector_count × sector_size`. It is read only:
-replace or update gets ACCESS. The patcher's stream reader uses it for raw
-sectors at byte offsets. That used to need the data track's BIN as a
-separate open file.
+replace or update gets ACCESS. A client that streams raw sectors at byte
+offsets can use it instead of opening the data track's BIN as a separate file.
 
 **Results:**
 
@@ -280,9 +275,9 @@ never delivered, as for an OPEN_FILE handle.
 
 A device without the image format answers OPEN_DISC on an image with
 INVALID or UNSUPPORTED. A device without OPEN_DISC_BLOB answers `16` as an
-unknown subcommand, which the library reports as `MMCE_FS_UNSUPPORTED`. The
-launcher refuses both cases ("MMCE FIRMWARE HAS NO DISC IMAGE SUPPORT"):
-there is no file-mode fallback.
+unknown subcommand, which the library reports as `MMCE_FS_UNSUPPORTED`. A
+client that needs images should treat both cases as "firmware too old"; there
+is no file-mode fallback.
 
 ## 4. Creating and using images
 
@@ -290,20 +285,26 @@ there is no file-mode fallback.
   CUE, its BIN files and a `.sbi`/`.lsd` beside it, and writes the image
   with the `GMID`, `NAME`, `CUE `, `SRCF` (and `SBI `/`LSD `) blobs. It
   runs at host disk speed (a 9-track disc: pack 2.6 s, unpack 6 s).
+  * Supported CUE subset: `FILE "<name>" BINARY` (relative to the CUE's
+    directory, one or more), `TRACK nn MODE1/2048`, `MODE1/2352`,
+    `MODE2/2352` or `AUDIO`, `INDEX 00`, `INDEX 01` (other indices
+    ignored), `PREGAP`, `FLAGS`, and the ignored `REM`, `CATALOG`, `TITLE`,
+    `PERFORMER`, `SONGWRITER`, `ISRC`, `CDTEXTFILE`. Anything else (`WAVE`/`MP3` files,
+    `MODE2/2336`, `CDG`, `POSTGAP`) is refused. A file must hold one sector
+    size, and its size must be a multiple of it. `PREGAP` sectors are inserted
+    before the track's INDEX 01 and stored as zero bytes.
   * `unpack` rebuilds the original CUE/BIN set byte for byte, checked
     against `SRCF`.
   * `verify` checks the header, both directory copies, every blob CRC and
     the source SHA-1s.
-  * `put` and `get` add or extract one blob. Patcher packs built offline
-    (`patcher_v2/bench/make_pack.py`) go in with
-    `put GAME.mmcd PV2P GAME.PV2` and `put GAME.mmcd PV2I GAME.PVI`.
-* **The launcher.** It looks for `GAME.MMCD`, or for the only `*.MMCD` at
-  either MMCE root, or takes the path from a launch request. It writes
-  `PV2P` and `PV2I` through replace views on the first launch, and reads
-  them through read views afterwards.
-* **On the device (later, optional).** A Suite menu action could convert a
+  * `put` and `get` add or extract one blob, for example
+    `put GAME.mmcd XAPP data.bin`.
+* **Console clients.** Open the image with OPEN_DISC, read sectors with
+  READ_SECTORS or the `SECT` view, and keep client data in blobs through
+  replace or update views (§3.2).
+* **On the device (later, optional).** A firmware menu action could convert a
   CUE/BIN directory. The card wrote only about 0.75 MB/s over USB mass
-  storage on the rig. At a similar firmware rate, that is about 15 minutes
+  storage in our measurements. At a similar firmware rate, that is about 15 minutes
   per CD, plus free space for a second copy. So conversion must only start
   when the user asks, and it must show progress.
 
@@ -326,19 +327,17 @@ there is no file-mode fallback.
    image file. Append + A/B directory keeps the sector data safe, and
    `compact` reclaims space later. The alternative is a second small file,
    at the cost of one handle.
-4. **Tool location.** ps1-mmce, which owns the format, or patcher_v2, which
-   also builds packs?
-5. **Audio conversion while packing.** Two possible features, both left
+4. **Audio conversion while packing.** Two possible features, both left
    out of version 1:
    * *Dropping audio sectors* to save space (often 50–80 % of a disc). This
      breaks the fixed-offset rule, so it needs a per-track data offset and
      a required flag, which old readers refuse.
-   * *Converting audio to SPU ADPCM* for a future patcher-side playback
+   * *Converting audio to SPU ADPCM* for a future console-side playback
      path, stored as a blob (`XAUD`, one per track). It is additive, but
      only useful once something plays it.
-6. **View ids.** `11`…`14` keep views apart from file handles, so a device
+5. **View ids.** `11`…`14` keep views apart from file handles, so a device
    with more file handles can still tell them apart. Should the range be
    advertised in GET_CAPABILITIES instead of fixed?
-7. **Writer concurrency.** One writing view per disc keeps the end of the
+6. **Writer concurrency.** One writing view per disc keeps the end of the
    file and the directory entry's size consistent. Is that enough for
-   other clients (Suite, homebrew)?
+   other clients?

@@ -310,7 +310,7 @@ int mmce_fs_open_disc(const mc_link_t *link, unsigned slot, const char *image_pa
 enum { MMCE_FS_BLOB_READ = 0, MMCE_FS_BLOB_REPLACE = 1, MMCE_FS_BLOB_UPDATE = 2 };
 /**
  * @brief Open a view on a tagged blob of the mounted image (OPEN_DISC_BLOB).
- * @param tag Four bytes, e.g. "PV2P"; "SECT" is the sector data (read only).
+ * @param tag Four bytes, e.g. "XAPP"; "SECT" is the sector data (read only).
  * @param access MMCE_FS_BLOB_READ, _REPLACE (new blob, committed by
  * mmce_fs_close_file) or _UPDATE (in place, fixed size).
  * @param[out] handle A file handle for read/write/seek/read_at/close_file. Views

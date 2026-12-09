@@ -73,6 +73,6 @@ handles; allow the device time to load the new card before the next request.
 | 3 | `00` | Length N (`strlen + 1`) |
 | 4 … 3+N | `00` | Name bytes, NUL last |
 
-The specification marks this command as not yet implemented in devices; the
-PCSX-Redux MMCE device answers it. `mmce_get_card_name()` keeps at most 63
+The specification marks this command as not yet implemented in devices.
+`mmce_get_card_name()` keeps at most 63
 characters and replaces non-printable bytes with `?`.

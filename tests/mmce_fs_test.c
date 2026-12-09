@@ -1164,7 +1164,7 @@ static void test_disc_subq_blob(void) {
     reset_script();
     head(0x16);
     add(5, 0, 1);
-    add('P', 0, 1); add('V', 0, 1); add('2', 0, 1); add('P', 0, 1);
+    add('X', 0, 1); add('A', 0, 1); add('P', 0, 1); add('P', 0, 1);
     add(MMCE_FS_BLOB_REPLACE, 0, 1);
     busy();
     next_transfer();
@@ -1173,7 +1173,7 @@ static void test_disc_subq_blob(void) {
     add(0, 0x11, 1);
     term();
     next_transfer();
-    assert(mmce_fs_open_disc_blob(&link, 1, 5, "PV2P", MMCE_FS_BLOB_REPLACE, &handle, &result) == 0);
+    assert(mmce_fs_open_disc_blob(&link, 1, 5, "XAPP", MMCE_FS_BLOB_REPLACE, &handle, &result) == 0);
     assert(result == MMCE_FS_RESULT_OK && handle == 0x11);
 }
 

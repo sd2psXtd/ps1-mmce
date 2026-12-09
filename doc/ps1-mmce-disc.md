@@ -2,7 +2,7 @@
 
 Status: **experimental, part of protocol 1.0.** The commands, frames and the
 `.mmcd` format may change incompatibly in a 1.x release. Implemented by the
-sd2psx firmware (PS1 MMCE FS), the PCSX-Redux MMCE device model and this
+sd2psXtd firmware (PS1 MMCE FS) and this
 repository's client API (`mmce_fs_open_disc`, `_get_toc`, `_read_sectors`,
 `_close_disc`, `_get_subq`, `_get_subq_at`, `_open_disc_blob` in
 `mmce/mmce_fs.h`). These are optional commands of protocol 1.0
@@ -188,7 +188,7 @@ the unsupported subcommand as in Discovery (`MMCE_FS_UNSUPPORTED`).
 ## 16 — OPEN_DISC_BLOB
 
 Opens a file-handle *view* onto a tagged blob of the mounted image (the
-patcher's module pack, the game ID, the raw sector data as `SECT`). The
+game ID, client data, the raw sector data as `SECT`). The
 request, access modes, handle range, results and limits are specified in
 [ps1-mmce-image.md](ps1-mmce-image.md) §3.2. A device without it answers the
 unsupported subcommand as in Discovery (`MMCE_FS_UNSUPPORTED`).
@@ -213,13 +213,13 @@ pass them on unchanged. A device without GET_SUBQ_AT answers the unsupported
 subcommand as in Discovery (`MMCE_FS_UNSUPPORTED`).
 
 Why on the device: the table is part of the image the device already mounts,
-and every client (patcher, Suite, homebrew) gets the same data. A client that
+and every client gets the same data. A client that
 only needs a few LBAs, such as a `CdlGetlocP` hook, asks per LBA instead of
 copying the table into scarce console RAM.
 
 ## Implementation notes (non-normative)
 
-* **sd2psx firmware**: OPEN_DISC/CLOSE_DISC are worker operations next to
+* **sd2psXtd firmware**: OPEN_DISC/CLOSE_DISC are worker operations next to
   OPEN_FILE/CLOSE_FILE. READ_SECTORS reuses the READ operation and ring; only
   the block source changes from "fd + byte cursor" to "(handle, LBA, format)",
   where the byte position is `data_offset + LBA × sector_size` and the selected
@@ -228,7 +228,5 @@ copying the table into scarce console RAM.
 * **Console client**: `mmce/mmce_fs.h` in this repository. A CD-library
   replacement maps `CdRead` to READ_SECTORS with DATA (or RAW_NOSYNC/FORM2 per
   `CdlSetmode`), `GetTN`/`GetTD`/`CdGetToc` to GET_TOC, and a `CdlGetlocP`
-  hook to GET_SUBQ_AT (patcher_v2 asks only for LBAs between the first and last
-  override, which it learns from GET_SUBQ entries 0 and count-1).
-* **Emulator**: the custom PCSX-Redux MMCE device (`src/core/mmce.cc`) needs
-  the same commands for testing; behaviour must match this document.
+  hook to GET_SUBQ_AT. A client can learn the first and last overridden LBA
+  from GET_SUBQ entries 0 and count-1 and ask only inside that range.

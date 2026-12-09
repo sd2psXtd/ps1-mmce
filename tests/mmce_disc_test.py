@@ -88,15 +88,15 @@ def main():
         assert md.get_blob(f, 'SBI ') == bytes(sbi)
     # put / replace through the A/B directory
     with open(img, 'r+b') as f:
-        md.put_blob(f, 'PV2P', b'pack v1')
-        md.put_blob(f, 'PV2P', b'pack v2, longer')
-        assert md.get_blob(f, 'PV2P') == b'pack v2, longer'
+        md.put_blob(f, 'XAPP', b'pack v1')
+        md.put_blob(f, 'XAPP', b'pack v2, longer')
+        assert md.get_blob(f, 'XAPP') == b'pack v2, longer'
         gen2, at2, _ = md.read_directory(f)
         # a torn write of the newest copy falls back to the older one
         f.seek(at2 + 8)
         f.write(b'\xff\xff\xff\xff')
         gen3, _, _ = md.read_directory(f)
-        assert gen3 == gen2 - 1 and md.get_blob(f, 'PV2P') == b'pack v1'
+        assert gen3 == gen2 - 1 and md.get_blob(f, 'XAPP') == b'pack v1'
     md.verify(img)
     # exact unpack
     out = root / 'out'

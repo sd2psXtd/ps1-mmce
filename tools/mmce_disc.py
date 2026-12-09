@@ -8,8 +8,8 @@
   mmce_disc.py put GAME.mmcd TAG FILE         add or replace a blob (append + A/B directory)
   mmce_disc.py get GAME.mmcd TAG FILE
 
-The CUE subset and the LBA mapping are the device's (doc/ps1-mmce-disc.md,
-sd2psx ps1_mmce_fs_cue.c): PREGAP sectors are inserted right before their
+The CUE subset and the LBA mapping (LBA 0 is MSF 00:02:00, see
+doc/ps1-mmce-disc.md): PREGAP sectors are inserted right before their
 track's INDEX 01 and stored as zero bytes.
 """
 import argparse
