@@ -1,6 +1,7 @@
 # PS1 MMCE — Single-File Disc Image (`.mmcd`)
 
-Status: **draft for review** (2026-12-06), implemented in:
+Status: **experimental** (1.0 ships it, but the format may still change
+incompatibly; version 1 images are what this document describes). Implemented in:
 
 * the host tool `tools/mmce_disc.py` (pack, unpack, verify, info, put, get)
   with the test `tests/mmce_disc_test.py`;

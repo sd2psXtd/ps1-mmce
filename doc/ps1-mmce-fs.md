@@ -47,7 +47,7 @@ and observe ACK high before the next field. They provide no additional integrity
 guarantee. Headers, block metadata, availability, and footers use normal byte
 exchanges. A host must validate such acceleration for its device and wiring.
 
-#### Fast ACK request (extension)
+#### Fast ACK request (optional)
 
 A host that already runs the payload at reload `0x20` or faster may send `A5`
 instead of `00` in the reserved header byte (wire byte 3). The device answers
@@ -112,14 +112,16 @@ reply. Deselect after observing that terminal response.
 | `0C` | CLOSE_DIR | Handle | Result |
 | `0D` | POLL | None | Active stage's response |
 | `0E` | ABORT | None, no reserved header byte | BUSY or terminator |
-| `10` | OPEN_DISC | Path of a `.cue` | Result, disc handle — [disc extension](ps1-mmce-disc.md) |
+| `10` | OPEN_DISC | Path of a `.mmcd` | Result, disc handle — [disc extension](ps1-mmce-disc.md) |
 | `11` | GET_TOC | Disc handle, track | TOC frame — [disc extension](ps1-mmce-disc.md) |
 | `12` | READ_SECTORS | Disc handle, LBA, count, format | Read stream — [disc extension](ps1-mmce-disc.md) |
 | `13` | CLOSE_DISC | Disc handle | Result — [disc extension](ps1-mmce-disc.md) |
 | `14` | READ_AT | Handle, offset, block count, final length | Read stream — extension, see below |
 
-`10`–`14` are extensions on top of 1.0; `0F` is unassigned. A client discovers
-an extension by using it: a device without it answers terminal `FF` at wire
+`10`–`13` and `15`–`17` are the **experimental** disc commands; `14` is the optional
+READ_AT; `0F` is unassigned. All of them are part of protocol 1.0 but optional,
+and the disc commands are not covered by the 1.0 compatibility promise. A client
+discovers an optional command by using it: a device without it answers terminal `FF` at wire
 byte 3 (see Common header) and nothing is staged.
 
 ### Results
@@ -476,7 +478,7 @@ write bytes are not undone. Interrupted-read position is not a host guarantee:
 seek explicitly to a known offset before issuing a fresh READ_FILE. An ABORT
 timeout or failed seek ends automatic recovery; do not continue on dirty state.
 
-## 14 — READ_AT (extension)
+## 14 — READ_AT (optional)
 
 Positionless read: one transaction replaces SEEK_FILE + READ_FILE. The device
 keeps a read-ahead ring per file handle and refills it while idle, so a request
@@ -504,7 +506,7 @@ Rules:
   staged commands discard the read-ahead ring first; it is refilled later.
 * The ring holds data of one handle at a time; alternating handles still works
   but every switch is a miss.
-* Firmware without the extension answers terminal `FF` at wire byte 3.
+* Firmware without READ_AT answers terminal `FF` at wire byte 3.
 
 Example: 300 bytes at offset `0x1000` from handle 4, ring hit:
 OUT `81 28 14 00 04 00 00 10 00 00 02 00 2C`, then clock `01 00 00 01 00`,

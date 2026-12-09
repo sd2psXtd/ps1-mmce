@@ -91,10 +91,10 @@ On an interrupted write the current request's acceptance is unknown: the SDK
 returns zero for that request and does not imply zero side effects. High-level
 multi-request writes retain counts from earlier confirmed requests.
 
-Extensions share the same framing code. READ_FILE, READ_AT and READ_SECTORS use
+The optional commands share the same framing code. READ_FILE, READ_AT and READ_SECTORS use
 one stream reader (`read_impl`); READ_AT additionally accepts a first block in
 the request selection. The disc calls reuse the staged open/close helpers, and
-GET_TOC is a single selection. An extension the device lacks is detected at the
+GET_TOC is a single selection. An optional command the device lacks is detected at the
 reserved header byte (`FF`) and returned as `MMCE_FS_UNSUPPORTED` before any
 parameter is sent, so it never leaves a stage behind. The fast ACK request is a
 per-slot flag that only changes the reserved byte's value at reloads <= 0x20.

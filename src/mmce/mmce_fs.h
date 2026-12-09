@@ -19,9 +19,10 @@
  * briefly wait for an already-buffered next block. This client drives the
  * FS_POLL (0x0d) loop between transfers.
  *
- * Extensions on top of protocol 1.0 (doc/ps1-mmce-fs.md, doc/ps1-mmce-disc.md):
- * disc images (OPEN_DISC, GET_TOC, READ_SECTORS, CLOSE_DISC), positionless
- * reads (READ_AT) and the fast ACK request. A device without an extension
+ * Optional parts of protocol 1.0 (doc/ps1-mmce-fs.md): positionless reads
+ * (READ_AT), the fast ACK request and, EXPERIMENTAL (may change in a 1.x
+ * release, doc/ps1-mmce-disc.md), disc images (OPEN_DISC, GET_TOC,
+ * READ_SECTORS, CLOSE_DISC, GET_SUBQ, OPEN_DISC_BLOB). A device without one
  * rejects it at the reserved header byte; the call then returns
  * MMCE_FS_UNSUPPORTED without side effects, and the client may fall back.
  */
@@ -274,7 +275,7 @@ int mmce_fs_read_dir(const mc_link_t *link, unsigned slot, uint8_t handle,
 int mmce_fs_close_dir(const mc_link_t *link, unsigned slot, uint8_t handle,
                       uint8_t *result);
 
-/* ---- Disc image extension (doc/ps1-mmce-disc.md) ---- */
+/* ---- Disc image commands, EXPERIMENTAL (doc/ps1-mmce-disc.md) ---- */
 
 /** @brief READ_SECTORS formats and their bytes per sector. */
 typedef enum {

@@ -1,10 +1,11 @@
-# PS1 MMCE FS — Disc Image Extension
+# PS1 MMCE FS — Disc Image Commands (experimental)
 
-Status: **implemented** — sd2psx firmware (PS1 MMCE FS), the PCSX-Redux MMCE
+Status: **experimental, part of protocol 1.0.** The commands, frames and the
+`.mmcd` format may change incompatibly in a 1.x release. **Implemented** — sd2psx firmware (PS1 MMCE FS), the PCSX-Redux MMCE
 device model, and this repository's client API (`mmce_fs_open_disc`,
 `mmce_fs_get_toc`, `mmce_fs_read_sectors`, `mmce_fs_close_disc` in
-`mmce/mmce_fs.h`). Extends protocol 1.0 ([ps1-mmce-fs.md](ps1-mmce-fs.md))
-without changing any 1.0 command or frame.
+`mmce/mmce_fs.h`). Optional commands of protocol 1.0 ([ps1-mmce-fs.md](ps1-mmce-fs.md));
+they change no core command or frame.
 
 ## Purpose
 

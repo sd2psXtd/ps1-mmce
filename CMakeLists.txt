@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ps1_mmce VERSION 1.1.0 LANGUAGES C)
+project(ps1_mmce VERSION 1.0.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

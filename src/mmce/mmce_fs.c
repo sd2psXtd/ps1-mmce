@@ -1144,7 +1144,7 @@ int mmce_fs_close_dir(const mc_link_t* link, unsigned slot, uint8_t handle, uint
                       FRAME_RESULT, FRAME_RESULT, result, 0, 0);
 }
 
-/* ---- Disc image extension (doc/ps1-mmce-disc.md) ---- */
+/* ---- Disc image commands, EXPERIMENTAL (doc/ps1-mmce-disc.md) ---- */
 
 uint32_t mmce_fs_sector_size(mmce_fs_sector_format_t format) {
     switch (format) {

@@ -52,13 +52,13 @@ int example_read_at(uint8_t handle, uint32_t offset, uint8_t *dst, uint32_t leng
     return result;              /* device result: 0 OK, 1 EOF (short read), ... */
 }
 
-/* 3. CD images: the device parses the CUE; the console reads by disc LBA. */
+/* 3. CD images (experimental): the device mounts the .mmcd image; the console reads by disc LBA. */
 int example_disc(uint8_t *sector /* 2048 bytes */) {
     const sio_bus_t *bus = sio_bus_default();
     uint8_t disc = 0, result = MMCE_FS_RESULT_INTERNAL;
     uint32_t received = 0;
     mmce_fs_toc_t toc;
-    int error = mmce_fs_open_disc(bus, 0, "PS1-Games/Game.cue", &disc, &result);
+    int error = mmce_fs_open_disc(bus, 0, "PS1-Games/Game.mmcd", &disc, &result);
     if (error || result != MMCE_FS_RESULT_OK)
         return error ? error : result;
     error = mmce_fs_get_toc(bus, 0, disc, 0, &toc, &result); /* tracks toc.first..toc.last */
