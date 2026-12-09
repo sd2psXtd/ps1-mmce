@@ -297,15 +297,28 @@ typedef struct {
 } mmce_fs_toc_t;
 
 /**
- * @brief Mount the CD image described by a CUE sheet.
+ * @brief Mount a single-file disc image (.mmcd, doc/ps1-mmce-image.md).
  * @param[out] handle Disc handle, valid on device success. Disc handles are
  * rejected by the file and directory calls and count against max_handles.
  * @return MMCE_FS_UNSUPPORTED on firmware without the disc extension.
  * @note One disc can be mounted at a time (a second open reports NO_HANDLES).
  */
-int mmce_fs_open_disc(const mc_link_t *link, unsigned slot, const char *cue_path,
+int mmce_fs_open_disc(const mc_link_t *link, unsigned slot, const char *image_path,
                       uint8_t *handle, uint8_t *result);
-/** @brief Unmount a disc handle. */
+/** Access modes of mmce_fs_open_disc_blob. */
+enum { MMCE_FS_BLOB_READ = 0, MMCE_FS_BLOB_REPLACE = 1, MMCE_FS_BLOB_UPDATE = 2 };
+/**
+ * @brief Open a view on a tagged blob of the mounted image (OPEN_DISC_BLOB).
+ * @param tag Four bytes, e.g. "PV2P"; "SECT" is the sector data (read only).
+ * @param access MMCE_FS_BLOB_READ, _REPLACE (new blob, committed by
+ * mmce_fs_close_file) or _UPDATE (in place, fixed size).
+ * @param[out] handle A file handle for read/write/seek/read_at/close_file. Views
+ * do not count against max_handles (at most 4 per disc).
+ * @return MMCE_FS_UNSUPPORTED on firmware without blob views.
+ */
+int mmce_fs_open_disc_blob(const mc_link_t *link, unsigned slot, uint8_t disc, const char tag[4],
+                           uint8_t access, uint8_t *handle, uint8_t *result);
+/** @brief Unmount a disc handle (ends its blob views; uncommitted blobs are discarded). */
 int mmce_fs_close_disc(const mc_link_t *link, unsigned slot, uint8_t handle,
                        uint8_t *result);
 /**
@@ -315,6 +328,30 @@ int mmce_fs_close_disc(const mc_link_t *link, unsigned slot, uint8_t handle,
  */
 int mmce_fs_get_toc(const mc_link_t *link, unsigned slot, uint8_t handle, uint8_t track,
                     mmce_fs_toc_t *toc, uint8_t *result);
+/** One subchannel Q override of a mounted disc (GET_SUBQ, ps1-mmce-disc.md). */
+typedef struct {
+    uint32_t lba;
+    uint8_t q[10];   /* control/ADR, track, index, rel M S F, 0, abs M S F (BCD) */
+    uint8_t flags;   /* bit 0: CRC was stored in the source (LSD) */
+    uint16_t count;  /* entries in the disc's table (also set on RANGE) */
+} mmce_fs_subq_t;
+/**
+ * @brief Read override entry index of a mounted disc's subchannel table
+ * (the Q table in the image header; one selection, no POLL).
+ * @param[out] subq Optional; count is valid on OK and RANGE (index past the end).
+ * @return MMCE_FS_UNSUPPORTED on firmware without GET_SUBQ.
+ */
+int mmce_fs_get_subq(const mc_link_t *link, unsigned slot, uint8_t handle, uint16_t index,
+                     mmce_fs_subq_t *subq, uint8_t *result);
+/**
+ * @brief Look up the override for one sector (GET_SUBQ_AT, ps1-mmce-disc.md).
+ * @param[out] loc Optional; the 8 CdlGetlocP bytes (track, index, relative
+ * M S F, absolute M S F) on OK, zeros otherwise (NOT_FOUND: no override).
+ * The device answers from the mounted table even while a read is staged.
+ * @return MMCE_FS_UNSUPPORTED on firmware without GET_SUBQ_AT.
+ */
+int mmce_fs_get_subq_at(const mc_link_t *link, unsigned slot, uint8_t handle, uint32_t lba,
+                        uint8_t loc[8], uint8_t *result);
 /**
  * @brief Read count sectors starting at lba in the given format.
  * @param data Required; receives count * mmce_fs_sector_size(format) bytes,

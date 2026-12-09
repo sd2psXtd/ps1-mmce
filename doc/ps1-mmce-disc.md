@@ -35,10 +35,13 @@ or refuse; the library reports this as `MMCE_FS_UNSUPPORTED`.
 
 | ID | Name | Request parameters | Completed result |
 |---|---|---|---|
-| `10` | OPEN_DISC | Path of a `.cue` | Handle frame (disc handle) |
+| `10` | OPEN_DISC | Path of an `.mmcd` image | Handle frame (disc handle) |
 | `11` | GET_TOC | Disc handle, track | TOC frame (immediate, no POLL) |
 | `12` | READ_SECTORS | Disc handle, LBA, count, format | Read stream (as READ_FILE) |
 | `13` | CLOSE_DISC | Disc handle | Result |
+| `15` | GET_SUBQ | Disc handle, entry index | 18-byte reply (immediate, no POLL) |
+| `16` | OPEN_DISC_BLOB | Disc handle, tag, access | Handle frame (view; [ps1-mmce-image.md](ps1-mmce-image.md) §3.2) |
+| `17` | GET_SUBQ_AT | Disc handle, LBA | 9-byte reply (immediate, no POLL, also while a read is staged) |
 
 Disc handles are a third handle type: they are not file or directory handles
 and are rejected by every 1.0 command (BAD_HANDLE). They count against the
@@ -54,6 +57,11 @@ same value libcd's `CdPosToInt` returns. The INDEX 01 of track 1 is LBA 0.
 Track pregaps (INDEX 00) have the LBAs that precede their INDEX 01.
 
 ## 10 — OPEN_DISC
+
+> **Superseded (2026-12-06):** the device mounts only the single-file image
+> ([ps1-mmce-image.md](ps1-mmce-image.md) §3.1); a CUE path is UNSUPPORTED.
+> The CUE rules below are what the host tool `tools/mmce_disc.py pack`
+> accepts.
 
 Body: one Path field (1.0 §Path) naming the CUE, then BUSY or an immediate
 handle-frame rejection, exactly as OPEN_DIR. POLL returns a handle frame.
@@ -161,6 +169,84 @@ Read sector LBA 16 (the ISO primary volume descriptor) as DATA from handle 2:
    final replies `F0 FF`.
 2. POLL as in 1.0. Eight 256-byte blocks (sequence 0…7) deliver the 2048
    bytes; the final availability is `00` and no footer follows.
+
+## 15 — GET_SUBQ
+
+Status: **implemented, not yet released** (2026-12-06): sd2psx firmware
+(local patch on `feat/mmce_fs`), the PCSX-Redux MMCE device model, and
+`mmce_fs_get_subq` in this repository. Subcommand `0x15` (`0x14` is the 1.0
+READ_AT). Serves subchannel Q overrides for discs protected by LibCrypt,
+which check `CdlGetlocP` results at a few dozen sectors whose Q data differs
+from what the CUE geometry implies.
+
+**Device side.** The table comes from the image header's Q table
+([ps1-mmce-image.md](ps1-mmce-image.md) §2.3), which the host tool fills from
+`<cue stem>.lsd`, else `<cue stem>.sbi` (Redump subchannel formats) beside
+the CUE, sorted by LBA (capacity 256 entries). The source formats:
+
+* SBI: header `SBI\0`, then per entry 3 BCD bytes (absolute MSF), a type byte
+  and data. Type `01` carries the 10 Q bytes. Types `02`/`03` (partial
+  entries) void the file; none of 102 Redump SBI files checked uses them (all
+  type `01`, 32 entries each).
+* LSD: per entry 3 BCD bytes MSF, 10 Q bytes, 2 CRC bytes.
+* LBA = MSF - 150 frames.
+
+**Request.** Body: disc handle, entry index `N:u16` (big-endian). Answered on
+the SIO core from the mounted table, like GET_TOC (immediate, no POLL). The
+reply is one 18-byte block:
+
+| Reply offset | Field | Description |
+|---:|---|---|
+| 0 | Result | OK, RANGE (N at or beyond the count), BAD_HANDLE |
+| 1–4 | LBA:u32 | Sector of entry N (big-endian; zero unless OK) |
+| 5–14 | Q[10] | control/ADR, track, index, relative M S F, zero, absolute M S F (BCD) |
+| 15 | flags | bit 0: entry came from an LSD file (CRC stored, not checked) |
+| 16–17 | count:u16 | Entries in the table (0: no override file); valid with OK and RANGE |
+
+A client reads entry 0 to learn the count. A device without GET_SUBQ answers
+the unsupported subcommand as in Discovery (`MMCE_FS_UNSUPPORTED`).
+
+**Console side (patcher_v2).** The launcher reads entries 0 and count-1
+after OPEN_DISC (the first and last overridden LBA) and checks once that the
+device answers GET_SUBQ_AT. The payload's `CdlGetlocP` answer
+(`cd_disc_location`) synthesizes the position from the TOC and, for an LBA in
+that range, asks the device with GET_SUBQ_AT (one selection, ~15 bytes). An
+OK reply replaces the position; anything else leaves it. The lookup code is
+placed only for a disc with overrides; a disc without them costs nothing. If
+the resident has no room for it, the game runs without it (LibCrypt checks
+then fail as on a copied disc). Earlier the launcher copied up to 32 entries
+into a table in the resident; asking the device costs less resident memory
+(Spyro: Year of the Dragon did not fit with the table) and has no entry limit.
+
+## 17 — GET_SUBQ_AT
+
+Status: **implemented, not yet released** (2026-12-06): sd2psx firmware
+(local patch), the PCSX-Redux MMCE device model, `mmce_fs_get_subq_at`.
+
+**Request.** Body: disc handle, `LBA:u32` (big-endian). The device looks the
+LBA up in the mounted Q table (sorted by LBA; an image whose table is not
+strictly ascending does not mount) and answers in this selection. Unlike
+every other command, it is also answered while an operation is staged
+(between a BUSY and its POLL, e.g. a READ_AT read-ahead): it reads only the
+table filled at mount and leaves the staged operation untouched. The reply
+is one 9-byte block, then the terminator:
+
+| Reply offset | Field | Description |
+|---:|---|---|
+| 0 | Result | OK, NOT_FOUND (no override for this LBA), BAD_HANDLE |
+| 1–8 | GetlocP[8] | Q track, index, relative M S F, absolute M S F (BCD); zero unless OK |
+
+The 8 bytes are the `CdlGetlocP` result layout, so a console client can
+pass them on unchanged. A device without GET_SUBQ_AT answers the unsupported
+subcommand as in Discovery (`MMCE_FS_UNSUPPORTED`).
+
+Why on the device: the file sits beside the CUE the device already parses,
+naming and format handling (SBI vs LSD) stay in one place, and every client
+(patcher, Suite, homebrew) gets the same data.
+
+A single-file image format that carries the TOC, these overrides and the
+patcher's module pack in one file is proposed in
+[ps1-mmce-image.md](ps1-mmce-image.md).
 
 ## Implementation notes (non-normative)
 

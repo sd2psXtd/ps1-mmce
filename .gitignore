@@ -1,4 +1,6 @@
 # Prerequisites
+/build/
+/html/
 *.d
 
 # Object files
@@ -53,3 +55,4 @@ dkms.conf
 
 # debug information files
 *.dwo
+*/__pycache__

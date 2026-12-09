@@ -25,6 +25,9 @@ enum {
     MMCE_FS_READ_SECTORS = 0x12,
     MMCE_FS_CLOSE_DISC = 0x13,
     MMCE_FS_READ_AT = 0x14,
+    MMCE_FS_GET_SUBQ = 0x15,
+    MMCE_FS_OPEN_DISC_BLOB = 0x16,
+    MMCE_FS_GET_SUBQ_AT = 0x17,
     MMCE_FS_FAST_ACK_REQUEST = 0xa5,
     MMCE_FS_STREAM_BLOCK_READY = 0x01,
     MMCE_FS_STREAM_COMPLETE = 0x02,
@@ -410,6 +413,15 @@ static int send_open_params(transaction_t* transaction, const op_args_t* args) {
 
 static int send_open_dir_params(transaction_t* transaction, const op_args_t* args) {
     return send_path(transaction, args->path[0], 1);
+}
+
+static int send_blob_params(transaction_t* transaction, const op_args_t* args) {
+    int error = send_zeroed(transaction, args->handle);
+    for (unsigned i = 0; i < 4 && !error; ++i)
+        error = send_zeroed(transaction, (uint8_t)args->path[0][i]);
+    if (!error)
+        error = send_zeroed(transaction, args->flags);
+    return error;
 }
 
 static int send_path_params(transaction_t* transaction, const op_args_t* args) {
@@ -1144,10 +1156,17 @@ uint32_t mmce_fs_sector_size(mmce_fs_sector_format_t format) {
     return 0U;
 }
 
-int mmce_fs_open_disc(const mc_link_t* link, unsigned slot, const char* cue_path,
+int mmce_fs_open_disc(const mc_link_t* link, unsigned slot, const char* image_path,
                       uint8_t* handle, uint8_t* result) {
-    op_args_t args = {0, 0, 0, 0, {cue_path, 0}, 0};
+    op_args_t args = {0, 0, 0, 0, {image_path, 0}, 0};
     return staged_run(link, slot, MMCE_FS_OPEN_DISC, send_path_params, &args,
+                      FRAME_OPEN, FRAME_OPEN, result, handle, 0);
+}
+
+int mmce_fs_open_disc_blob(const mc_link_t* link, unsigned slot, uint8_t disc, const char tag[4],
+                           uint8_t access, uint8_t* handle, uint8_t* result) {
+    op_args_t args = {disc, access, 0, 0, {tag, 0}, 0};
+    return staged_run(link, slot, MMCE_FS_OPEN_DISC_BLOB, send_blob_params, &args,
                       FRAME_OPEN, FRAME_OPEN, result, handle, 0);
 }
 
@@ -1177,6 +1196,64 @@ int mmce_fs_get_toc(const mc_link_t* link, unsigned slot, uint8_t handle, uint8_
         *result = bytes[0];
     if (toc && bytes[0] == MMCE_FS_RESULT_OK)
         *toc = (mmce_fs_toc_t){bytes[1], bytes[2], be32(bytes + 3)};
+    return finish_transaction(&transaction);
+}
+
+int mmce_fs_get_subq(const mc_link_t* link, unsigned slot, uint8_t handle, uint16_t index,
+                     mmce_fs_subq_t* subq, uint8_t* result) {
+    transaction_t transaction;
+    uint8_t bytes[18];
+    if (subq)
+        *subq = (mmce_fs_subq_t){0};
+    int error = begin_transaction(&transaction, link, slot, MMCE_FS_GET_SUBQ);
+    if (error)
+        return error;
+    error = send_zeroed(&transaction, handle);
+    if (!error)
+        error = send_zeroed(&transaction, (uint8_t)(index >> 8));
+    if (!error)
+        error = send_zeroed(&transaction, (uint8_t)index);
+    if (!error)
+        error = receive_block(&transaction, bytes, sizeof(bytes));
+    if (error) {
+        close_transaction(&transaction);
+        return error;
+    }
+    if (result)
+        *result = bytes[0];
+    if (subq && (bytes[0] == MMCE_FS_RESULT_OK || bytes[0] == MMCE_FS_RESULT_RANGE)) {
+        subq->count = (uint16_t)(bytes[16] << 8 | bytes[17]);
+        if (bytes[0] == MMCE_FS_RESULT_OK) {
+            subq->lba = be32(bytes + 1);
+            for (unsigned i = 0; i < 10; ++i)
+                subq->q[i] = bytes[5 + i];
+            subq->flags = bytes[15];
+        }
+    }
+    return finish_transaction(&transaction);
+}
+
+int mmce_fs_get_subq_at(const mc_link_t* link, unsigned slot, uint8_t handle, uint32_t lba,
+                        uint8_t loc[8], uint8_t* result) {
+    transaction_t transaction;
+    uint8_t bytes[9];
+    int error = begin_transaction(&transaction, link, slot, MMCE_FS_GET_SUBQ_AT);
+    if (error)
+        return error;
+    error = send_zeroed(&transaction, handle);
+    for (unsigned shift = 24; !error && shift <= 24; shift -= 8)
+        error = send_zeroed(&transaction, (uint8_t)(lba >> shift));
+    if (!error)
+        error = receive_block(&transaction, bytes, sizeof(bytes));
+    if (error) {
+        close_transaction(&transaction);
+        return error;
+    }
+    if (result)
+        *result = bytes[0];
+    if (loc)
+        for (unsigned i = 0; i < 8; ++i)
+            loc[i] = bytes[0] == MMCE_FS_RESULT_OK ? bytes[1 + i] : 0;
     return finish_transaction(&transaction);
 }
 
