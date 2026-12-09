@@ -8,13 +8,13 @@ incompatibly; version 1 images are what this document describes). Implemented in
 * the PCSX-Redux MMCE device model (image mount, blob views);
 * the client call `mmce_fs_open_disc_blob` in `mmce/mmce_fs.h`;
 * the patcher_v2 launcher;
-* the sd2psx firmware (local patch; host test
-  `tests/ps1/mmce_image/run.sh`), not yet run on hardware.
+* the sd2psx firmware (host test
+  `tests/ps1/mmce_image/run.sh`); patcher_v2 has run games from images on a
+  real console.
 
-This format replaces the CUE/BIN form
-on the device: OPEN_DISC accepts only an image. It changes no wire frame of
-[ps1-mmce-disc.md](ps1-mmce-disc.md) and adds one subcommand
-(`16`, OPEN_DISC_BLOB).
+OPEN_DISC accepts only this image; a CUE sheet is UNSUPPORTED. The image is the
+disc that [ps1-mmce-disc.md](ps1-mmce-disc.md) serves, and it adds one
+subcommand (`16`, OPEN_DISC_BLOB).
 
 ## 1. Purpose
 
@@ -206,7 +206,7 @@ The device opens the image read/write when it can, and read-only otherwise
 (views that write then report ACCESS). It keeps the track table, the Q
 table and the directory in RAM. GET_TOC, READ_SECTORS, GET_SUBQ and
 CLOSE_DISC keep their wire format and rules; GET_SUBQ_AT (0x17) looks up one
-LBA ([ps1-mmce-disc.md](ps1-mmce-disc.md)). As before, one disc can be
+LBA ([ps1-mmce-disc.md](ps1-mmce-disc.md)). One disc can be
 mounted at a time.
 
 ### 3.2 OPEN_DISC_BLOB (`16`)

@@ -882,7 +882,7 @@ static void test_unsupported_and_busy(void) {
     add(0x00, 0xff, 1);
     noack_at = offset - 1U;
     next_transfer();
-    assert(mmce_fs_open_disc(&link, 1, "a.cue", &handle, &result) == MMCE_FS_UNSUPPORTED);
+    assert(mmce_fs_open_disc(&link, 1, "a.mmcd", &handle, &result) == MMCE_FS_UNSUPPORTED);
     assert(begins == 1 && ends == 1 && handle == 0x55);
     /* A custom bus that cannot take SIO now: nothing selected, nothing sent. */
     reset_script();
@@ -1003,7 +1003,7 @@ static void test_disc(void) {
     uint8_t handle = 0, result = 0xee;
     uint32_t received = 0;
     mmce_fs_toc_t toc;
-    const char path[] = "PS1-Games/X.cue";
+    const char path[] = "PS1-Games/X.mmcd";
     assert(mmce_fs_sector_size(MMCE_FS_SECTOR_DATA) == 2048 && mmce_fs_sector_size(MMCE_FS_SECTOR_RAW) == 2352);
     assert(mmce_fs_sector_size(MMCE_FS_SECTOR_RAW_NOSYNC) == 2340 && mmce_fs_sector_size(MMCE_FS_SECTOR_FORM2) == 2328);
     assert(mmce_fs_sector_size((mmce_fs_sector_format_t)9) == 0);
@@ -1099,6 +1099,84 @@ static void test_disc(void) {
     assert(mmce_fs_close_disc(&link, 1, 5, &result) == 0 && result == 0);
 }
 
+/* GET_SUBQ, GET_SUBQ_AT and OPEN_DISC_BLOB wire frames. */
+static void test_disc_subq_blob(void) {
+    uint8_t handle = 0, result = 0xee, loc[8];
+    mmce_fs_subq_t subq;
+    static const uint8_t q[10] = {0x41, 1, 1, 0, 3, 0x12, 0, 0, 5, 0x37};
+    /* GET_SUBQ entry 3: result, LBA, Q, flags, count; immediate. */
+    reset_script();
+    head(0x15);
+    add(5, 0, 1);
+    add(0, 0, 1);
+    add(3, 0, 1);
+    add(0, 0x00, 1);
+    add(0, 0x00, 1); add(0, 0x00, 1); add(0, 0x12, 1); add(0, 0x34, 1);
+    for (unsigned i = 0; i < 10; ++i)
+        add(0, q[i], 1);
+    add(0, 0x01, 1);
+    add(0, 0x00, 1); add(0, 0x20, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_subq(&link, 1, 5, 3, &subq, &result) == 0 && result == MMCE_FS_RESULT_OK);
+    assert(subq.lba == 0x1234 && subq.flags == 1 && subq.count == 32 && !memcmp(subq.q, q, 10));
+    assert(begins == 1);
+    /* RANGE still reports the entry count. */
+    reset_script();
+    head(0x15);
+    add(5, 0, 1);
+    add(0, 0, 1);
+    add(0x40, 0, 1);
+    add(0, MMCE_FS_RESULT_RANGE, 1);
+    for (unsigned i = 0; i < 15; ++i)
+        add(0, 0, 1);
+    add(0, 0x00, 1); add(0, 0x20, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_subq(&link, 1, 5, 0x40, &subq, &result) == 0 && result == MMCE_FS_RESULT_RANGE);
+    assert(subq.count == 32 && subq.lba == 0);
+    /* GET_SUBQ_AT: big-endian LBA, 8 CdlGetlocP bytes on OK. */
+    reset_script();
+    head(0x17);
+    add(5, 0, 1);
+    add(0, 0, 1); add(0x01, 0, 1); add(0x23, 0, 1); add(0x45, 0, 1);
+    add(0, 0x00, 1);
+    for (unsigned i = 0; i < 8; ++i)
+        add(0, (uint8_t)(0x10 + i), 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_subq_at(&link, 1, 5, 0x012345, loc, &result) == 0 && result == MMCE_FS_RESULT_OK);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(loc[i] == 0x10 + i);
+    reset_script();
+    head(0x17);
+    add(5, 0, 1);
+    add(0, 0, 1); add(0, 0, 1); add(0, 0, 1); add(7, 0, 1);
+    add(0, MMCE_FS_RESULT_NOT_FOUND, 1);
+    for (unsigned i = 0; i < 8; ++i)
+        add(0, 0x55, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_get_subq_at(&link, 1, 5, 7, loc, &result) == 0 && result == MMCE_FS_RESULT_NOT_FOUND);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(loc[i] == 0);
+    /* OPEN_DISC_BLOB: disc, tag, access; BUSY, handle frame on POLL. */
+    reset_script();
+    head(0x16);
+    add(5, 0, 1);
+    add('P', 0, 1); add('V', 0, 1); add('2', 0, 1); add('P', 0, 1);
+    add(MMCE_FS_BLOB_REPLACE, 0, 1);
+    busy();
+    next_transfer();
+    poll_head();
+    add(0, 0x00, 1);
+    add(0, 0x11, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_open_disc_blob(&link, 1, 5, "PV2P", MMCE_FS_BLOB_REPLACE, &handle, &result) == 0);
+    assert(result == MMCE_FS_RESULT_OK && handle == 0x11);
+}
+
 int main(void) {
     test_protocol();
     test_seek64();
@@ -1114,6 +1192,7 @@ int main(void) {
     test_unsupported_and_busy();
     test_read_at();
     test_disc();
+    test_disc_subq_blob();
     link.receive_block = receive_block;
     test_protocol();
     test_seek64();
@@ -1129,8 +1208,9 @@ int main(void) {
     test_unsupported_and_busy();
     test_read_at();
     test_disc();
+    test_disc_subq_blob();
     puts("MMCE FS tests passed: reads, framing, chaining, EOF, errors, retries, "
-         "fast ACK, unsupported/busy, READ_AT, disc images");
+         "fast ACK, unsupported/busy, READ_AT, disc images, subchannel Q, blob views");
     return 0;
 }
 /* SPDX-License-Identifier: MIT */

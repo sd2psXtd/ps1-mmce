@@ -93,8 +93,9 @@ multi-request writes retain counts from earlier confirmed requests.
 
 The optional commands share the same framing code. READ_FILE, READ_AT and READ_SECTORS use
 one stream reader (`read_impl`); READ_AT additionally accepts a first block in
-the request selection. The disc calls reuse the staged open/close helpers, and
-GET_TOC is a single selection. An optional command the device lacks is detected at the
+the request selection. The disc calls (experimental) reuse the staged open/close helpers
+(OPEN_DISC_BLOB opens a view like OPEN_FILE), and GET_TOC, GET_SUBQ and
+GET_SUBQ_AT are single selections. An optional command the device lacks is detected at the
 reserved header byte (`FF`) and returned as `MMCE_FS_UNSUPPORTED` before any
 parameter is sent, so it never leaves a stage behind. The fast ACK request is a
 per-slot flag that only changes the reserved byte's value at reloads <= 0x20.
