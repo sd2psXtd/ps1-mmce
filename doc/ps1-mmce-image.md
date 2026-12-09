@@ -193,9 +193,9 @@ The path names an image. The device checks, in this order:
 |---|---|
 | the file exists | NOT_FOUND |
 | magic `MMCEDISC` (a CUE or any other file fails here) | UNSUPPORTED |
-| header CRC, field ranges, track table (§2.2) | INVALID |
+| header CRC | INVALID |
 | version 1, no unknown required flag | UNSUPPORTED |
-| file length ≥ `data_offset + sector_count × sector_size` | INVALID |
+| field ranges, track table (§2.2), file length ≥ `data_offset + sector_count × sector_size` | INVALID |
 | a valid directory copy | INVALID |
 
 The device opens the image read/write when it can, and read-only otherwise
