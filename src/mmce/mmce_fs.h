@@ -302,5 +302,13 @@ int mmce_fs_read_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle,
 /** @brief Close a directory handle (CLOSE_DIR). */
 int mmce_fs_close_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle,
                       uint8_t *result);
+/**
+ * @brief Close every file, directory and disc handle of the device (CLOSE_ALL).
+ *
+ * Optional: a device without it returns #MMCE_FS_UNSUPPORTED. Call it at
+ * startup to release handles an earlier program left open; it also closes
+ * handles that other code in this program still holds.
+ */
+int mmce_fs_close_all(const sio_bus_t *bus, unsigned slot, uint8_t *result);
 
 #endif

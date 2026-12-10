@@ -238,7 +238,7 @@ GET_TOC and the other disc commands reject a view with BAD_HANDLE.
 
 **Visibility and limits:**
 * A replace blob is invisible to read views until CLOSE_FILE commits it.
-* CLOSE_DISC, a card switch or a power loss before the commit discards the
+* CLOSE_DISC, CLOSE_ALL or a power loss before the commit discards the
   replace blob. The image is unchanged apart from unused bytes at its end.
 * One *writing* view (replace or update) per disc at a time: a second one
   gets ACCESS. On FAT/exFAT each open file object writes its own idea of

@@ -1009,3 +1009,7 @@ int mmce_fs_read_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle,
 int mmce_fs_close_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle, uint8_t *result) {
     return run_handle(bus, slot, MFS_CLOSE_DIR, handle, result);
 }
+
+int mmce_fs_close_all(const sio_bus_t *bus, unsigned slot, uint8_t *result) {
+    return run_handle(bus, slot, MFS_CLOSE_ALL, 0, result);
+}

@@ -868,6 +868,28 @@ static void test_unsupported_and_busy(void) {
     next_transfer();
     assert(mmce_fs_open_disc(&link, 1, "a.mmcd", &handle, &result) == MMCE_FS_UNSUPPORTED);
     assert(begins == 1 && ends == 1 && handle == 0x55);
+    /* CLOSE_ALL is optional too. */
+    reset_script();
+    add(0x81, 0, 1);
+    add(0x28, 0, 1);
+    add(0x0f, 0x5a, 1);
+    add(0x00, 0xff, 1);
+    noack_at = offset - 1U;
+    next_transfer();
+    assert(mmce_fs_close_all(&link, 1, &result) == MMCE_FS_UNSUPPORTED);
+    /* A device with CLOSE_ALL: framed as CLOSE_FILE with a reserved 00. */
+    reset_script();
+    head_reserved(0x0f, 0x00);
+    add(0x00, 0, 1);
+    busy();
+    next_transfer();
+    head_reserved(0x0d, 0x00);
+    add(0x00, 0x00, 1);
+    add(0x00, 0x00, 1); /* result OK */
+    term();
+    next_transfer();
+    result = 0x55;
+    assert(mmce_fs_close_all(&link, 1, &result) == 0 && result == 0);
     /* A custom bus that cannot take SIO now: nothing selected, nothing sent. */
     reset_script();
     select_result = MMCE_FS_BUSY;
@@ -1192,6 +1214,6 @@ int main(void) {
     test_disc();
     test_disc_subq_blob();
     puts("MMCE FS tests passed: reads, framing, chaining, EOF, errors, retries, "
-         "fast ACK, unsupported/busy, READ_AT, disc images, subchannel Q, blob views");
+         "fast ACK, unsupported/busy, CLOSE_ALL, READ_AT, disc images, subchannel Q, blob views");
     return 0;
 }

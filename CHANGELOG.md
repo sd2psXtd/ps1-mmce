@@ -5,6 +5,9 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
 ## Unreleased
 
+- MMCE FS: optional CLOSE_ALL (`0F`) and `mmce_fs_close_all()` release every
+  handle of the device, e.g. those a crashed program left open. Card switches
+  no longer discard uncommitted replace blobs; CLOSE_ALL does.
 - `tools/mmce_disc.py compact`: rewrites an `.mmcd` image without the space
   of replaced blobs (verified before it replaces the image).
 - `tests/mmce_disc_test.py` runs with ctest.

@@ -31,6 +31,7 @@ enum {
     MFS_CLOSE_DIR = 0x0c,
     MFS_POLL = 0x0d,
     MFS_ABORT = 0x0e,
+    MFS_CLOSE_ALL = 0x0f,
     MFS_OPEN_DISC = 0x10,
     MFS_GET_TOC = 0x11,
     MFS_READ_SECTORS = 0x12,

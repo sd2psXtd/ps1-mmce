@@ -112,14 +112,15 @@ reply. Deselect after observing that terminal response.
 | `0C` | CLOSE_DIR | Handle | Result |
 | `0D` | POLL | None | Active stage's response |
 | `0E` | ABORT | None, no reserved header byte | BUSY or terminator |
+| `0F` | CLOSE_ALL | Reserved byte | Result — optional, see below |
 | `10` | OPEN_DISC | Path of a `.mmcd` | Result, disc handle — [disc extension](ps1-mmce-disc.md) |
 | `11` | GET_TOC | Disc handle, track | TOC frame — [disc extension](ps1-mmce-disc.md) |
 | `12` | READ_SECTORS | Disc handle, LBA, count, format | Read stream — [disc extension](ps1-mmce-disc.md) |
 | `13` | CLOSE_DISC | Disc handle | Result — [disc extension](ps1-mmce-disc.md) |
 | `14` | READ_AT | Handle, offset, block count, final length | Read stream — extension, see below |
 
-`10`–`13` and `15`–`17` are the **experimental** disc commands; `14` is the optional
-READ_AT; `0F` is unassigned. All of them are part of protocol 1.0 but optional,
+`10`–`13` and `15`–`17` are the **experimental** disc commands; `0F` and `14` are
+the optional CLOSE_ALL and READ_AT. All of them are part of protocol 1.0 but optional,
 and the disc commands are not covered by the 1.0 compatibility promise. A client
 discovers an optional command by using it: a device without it answers terminal `FF` at wire
 byte 3 (see Common header) and nothing is staged.
@@ -480,6 +481,19 @@ close them explicitly. Pending results/blocks are discarded. Already accepted
 write bytes are not undone. Interrupted-read position is not a host guarantee:
 seek explicitly to a known offset before issuing a fresh READ_FILE. An ABORT
 timeout or failed seek ends automatic recovery; do not continue on dirty state.
+
+## 0F — CLOSE_ALL (optional)
+
+Same request and result-only framing as CLOSE_FILE; the handle byte is reserved
+and sent as `00`. The device closes every file, directory and disc handle,
+including blob views; uncommitted replace blobs are discarded. Every handle is
+released even when the result is IO_ERROR (a file failed to sync).
+
+A device may keep handles until they are closed, across card switches and
+console resets, since neither restarts it (sd2psXtd does). A client that starts up can send CLOSE_ALL
+to release handles an earlier program left open. It also closes handles that
+other code in the same program holds. A device without CLOSE_ALL answers
+terminal `FF` at wire byte 3.
 
 ## 14 — READ_AT (optional)
 
