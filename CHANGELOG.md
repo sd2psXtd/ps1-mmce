@@ -3,7 +3,7 @@
 All notable changes to ps1-mmce. Versions follow [Semantic Versioning](https://semver.org/):
 the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-10)
 
 First stable release.
 
