@@ -7,7 +7,9 @@
 
 enum { STANDARD_RELOAD = 0x88, NO_HANDLE = 0xff };
 
-/** @brief Fold a client error and a device result into one return value. */
+/** @brief Fold a client error and a device result into one return value. Call
+ *  the command first and pass its error: an argument list that both calls the
+ *  command and reads its result has no defined order (x86-64 GCC reads first). */
 static int combine(int error, uint8_t result) {
     if (error)
         return error;
@@ -80,7 +82,8 @@ int mcfs_init(mcfs_t *fs, const sio_bus_t *bus, unsigned slot) {
     fs->fallback = 1;
     standard_speed(fs);
 
-    error = combine(mmce_fs_get_capabilities(bus, slot, &fs->caps, &result), result);
+    error = mmce_fs_get_capabilities(bus, slot, &fs->caps, &result);
+    error = combine(error, result);
     if (error)
         return error;
     caps = &fs->caps;
@@ -279,9 +282,8 @@ int mcfs_seek(mcfs_t *fs, mcfs_file_t *file, int64_t offset, unsigned whence) {
     /* Rejected locally, so a failed seek leaves the position untouched. */
     if (whence == MCFS_SEEK_SET && offset < 0)
         return MMCE_FS_RESULT_RANGE;
-    return combine(mmce_fs_seek_file(fs->bus, fs->slot, file->handle, offset, (uint8_t)whence,
-                                     &position, &result),
-                   result);
+    int error = mmce_fs_seek_file(fs->bus, fs->slot, file->handle, offset, (uint8_t)whence, &position, &result);
+    return combine(error, result);
 }
 
 int mcfs_tell(mcfs_t *fs, mcfs_file_t *file, uint64_t *position) {
@@ -291,9 +293,8 @@ int mcfs_tell(mcfs_t *fs, mcfs_file_t *file, uint64_t *position) {
         return MCFS_NOT_READY;
     if (!file || !position)
         return MMCE_FS_ARGUMENT;
-    return combine(mmce_fs_seek_file(fs->bus, fs->slot, file->handle, 0, MCFS_SEEK_CUR,
-                                     position, &result),
-                   result);
+    int error = mmce_fs_seek_file(fs->bus, fs->slot, file->handle, 0, MCFS_SEEK_CUR, position, &result);
+    return combine(error, result);
 }
 
 /* ---- Directories ---- */
@@ -329,9 +330,8 @@ int mcfs_readdir(mcfs_t *fs, mcfs_dir_t *dir) {
         return MMCE_FS_ARGUMENT;
     entry.type = MMCE_FS_TYPE_FILE;
     entry.size = 0;
-    error = combine(mmce_fs_read_dir(fs->bus, fs->slot, dir->handle, &entry, dir->name,
-                                     MCFS_NAME_MAX, &result),
-                    result);
+    error = mmce_fs_read_dir(fs->bus, fs->slot, dir->handle, &entry, dir->name, MCFS_NAME_MAX, &result);
+    error = combine(error, result);
     if (!error) {
         dir->type = entry.type;
         dir->size = entry.size;
@@ -452,7 +452,8 @@ static int run_path(mcfs_t *fs, path_command_t command, const char *path) {
     error = check_path(fs, path, 0);
     if (error)
         return error;
-    return combine(command(fs->bus, fs->slot, path, &result), result);
+    error = command(fs->bus, fs->slot, path, &result);
+    return combine(error, result);
 }
 
 int mcfs_unlink(mcfs_t *fs, const char *path) {
@@ -478,5 +479,6 @@ int mcfs_rename(mcfs_t *fs, const char *source, const char *destination) {
         error = check_path(fs, destination, 0);
     if (error)
         return error;
-    return combine(mmce_fs_rename(fs->bus, fs->slot, source, destination, &result), result);
+    error = mmce_fs_rename(fs->bus, fs->slot, source, destination, &result);
+    return combine(error, result);
 }
