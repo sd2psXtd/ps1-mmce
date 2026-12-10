@@ -1,11 +1,12 @@
-#ifndef PSX_UTIL_TIME_H
-#define PSX_UTIL_TIME_H
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file time.h
  * @brief Polling timer-2 timebase and blocking delays for a freestanding PS1.
  * @note This shared state is single-owner and not interrupt-safe/reentrant.
  */
+#ifndef PSX_UTIL_TIME_H
+#define PSX_UTIL_TIME_H
+
 #include <stdint.h>
 
 /** @brief PS1 CPU clock in Hz. */
@@ -45,4 +46,3 @@ void util_delay_us(uint32_t microseconds);
 void util_delay_ms(uint32_t milliseconds);
 
 #endif
-/* SPDX-License-Identifier: MIT */

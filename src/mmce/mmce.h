@@ -1,21 +1,26 @@
+/* SPDX-License-Identifier: MIT */
+/**
+ * @file mmce.h
+ * @brief MMCE library: control commands and fast card reads.
+ *
+ * Also includes the filesystem API (mmce_fs.h and mcfs.h). The experimental
+ * disc commands are opt-in through mmce_disc.h.
+ *
+ * Pass sio_bus_default() or your own bus; initialize Util and SIO first.
+ * Calls are synchronous, not reentrant, and need exclusive use of the bus.
+ * Commands run at the standard rate and always deselect, also on failure.
+ */
 #ifndef PSX_MMCE_H
 #define PSX_MMCE_H
 
 #include <stdint.h>
-#include "sio/transport.h"
-#include "mmce_fs.h"
+
 #include "mcfs.h"
+#include "mmce_fs.h"
+#include "sio/transport.h"
 
 /**
- * @file
- * @brief MMCE controls, streaming card reads, and staged MFS1 filesystem client.
- * @note Pass sio_bus_default() or a borrowed custom bus. Initialize SIO/Util
- * first; calls require exclusive SIO ownership and are not reentrant.
- * Control/bulk commands select at standard speed and always release selection
- * after a successful select, including protocol/transport failure.
- */
-/**
- * Memory-card-bus control commands (address 0x81), as specified by the PS1
+ * @brief Memory-card-bus control commands (address 0x81), as specified by the PS1
  * game ID transmission protocol (https://gitlab.com/chriz2600/ps1-game-id-transmission)
  * and implemented by sd2psXtd and MemCard PRO devices.
  */
@@ -34,7 +39,7 @@ typedef enum {
  * game ID frame is at most 256 bytes (4 header bytes + length incl. NUL). */
 #define MMCE_GAME_ID_MAX 251U
 
-/** @brief Control errors; filesystem APIs use their own MMCE_FS_* domain. */
+/** @brief Errors of the control commands; the filesystem uses MMCE_FS_*. */
 enum {
     MMCE_OK = 0, MMCE_TX = -1, MMCE_RX = -2, MMCE_ACK = -3,
     MMCE_REPLY = -4, MMCE_ADDRESS = -6, MMCE_ARGUMENT = -8,
@@ -101,4 +106,3 @@ int mmce_read_card(const sio_bus_t *bus, unsigned slot, unsigned sector,
 extern unsigned mmce_failure_byte;
 
 #endif
-/* SPDX-License-Identifier: MIT */

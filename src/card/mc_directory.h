@@ -1,14 +1,14 @@
-#ifndef MC_DIRECTORY_H
-#define MC_DIRECTORY_H
-
-#include <stdint.h>
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file mc_directory.h
  * @brief Sony card geometry and in-memory directory-sector utilities.
  * @note No SIO I/O is performed. Sector buffers contain 128 bytes; directory
  * entries occupy sectors 1..15 and refer to physical save-data blocks 1..15.
  */
+#ifndef PSX_CARD_MC_DIRECTORY_H
+#define PSX_CARD_MC_DIRECTORY_H
+
+#include <stdint.h>
 
 enum {
     MC_SECTOR_SIZE = 128,
@@ -73,4 +73,3 @@ int mc_dir_chain(const uint8_t entries[MC_USER_BLOCK_COUNT + 1][MC_SECTOR_SIZE],
                  unsigned *chain_count);
 
 #endif
-/* SPDX-License-Identifier: MIT */

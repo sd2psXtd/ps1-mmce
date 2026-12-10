@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file mc_directory.c
  * @brief Memory-card directory checksums and chain validation.

@@ -1,58 +1,61 @@
+/* SPDX-License-Identifier: MIT */
+/**
+ * @file transport.h
+ * @brief Borrowed SIO bus interface used by the Card and MMCE clients.
+ *
+ * A bus is a table of callbacks. sio_bus_default() returns the built-in
+ * SIO0 bus; tests and tracing tools can pass their own. All calls are
+ * synchronous and require exclusive ownership of the bus.
+ *
+ * Every select() restores the standard framing and rate (reload 0x88).
+ * Every successful select() must be followed by deselect(), also after a
+ * failed transfer.
+ */
 #ifndef PSX_SIO_TRANSPORT_H
 #define PSX_SIO_TRANSPORT_H
 
 #include <stdint.h>
 
-/**
- * @file
- * @brief Borrowed SIO bus interface for Card and MMCE protocol clients.
- * @note All calls are synchronous and require exclusive bus ownership. Required
- * callbacks are select, xfer and deselect. Selection restores standard framing
- * and rate; every successful selection must eventually be deselected.
- */
+/** @brief How sio_bus_t::receive_block checks the device's per-byte ACK. */
 typedef enum {
-    SIO_BLOCK_ACK_EACH = 0, /**< Check every payload byte's ACK. */
-    SIO_BLOCK_ACK_LAST, /**< Built-in bus: RX-paced two-byte pipeline, with block-end ACK settling/release. */
-    SIO_BLOCK_ACK_NONE /**< Serial RX without ACK IRQ waits; settle/release ACK at block end. */
+    /** Wait for the ACK of every byte before clocking the next one. */
+    SIO_BLOCK_ACK_EACH = 0,
+    /** Two-byte pipeline: the next byte is clocked as soon as the previous
+     *  reply arrives. Individual ACKs are not checked; instead the block ends
+     *  with an 8 us settle and an ACK-released window of at least 3 us. */
+    SIO_BLOCK_ACK_LAST = 1,
 } sio_block_ack_t;
 
-/** @brief Transport callbacks; optional callbacks may be NULL. */
-typedef struct mc_link {
-    void *ctx; /**< Borrowed callback context. */
-    int (*select)(void *ctx, unsigned slot); /**< Select connector 0/1; zero succeeds. */
-    int (*xfer)(void *ctx, uint8_t tx, uint8_t *rx, int ack); /**< Exchange one byte; negative SIO error on failure. */
-    void (*deselect)(void *ctx); /**< Release select, including after failed transfers. */
-    void (*wait_us)(void *ctx, uint32_t microseconds); /**< Optional delay for polling. */
-    int (*set_baud)(void *ctx, uint16_t reload); /**< Optional idle-bus reload change. */
-    uint16_t (*ticks)(void *ctx); /**< Optional wrapping CPU/8 tick sample. */
-    uint32_t (*ticks32)(void *ctx); /**< Optional extended CPU/8 tick sample. */
+/** @brief SIO bus callbacks. Optional callbacks may be NULL. */
+typedef struct sio_bus {
+    /** Borrowed context passed to every callback. */
+    void *ctx;
+    /** Select connector 0 or 1. Returns 0 on success. Required. */
+    int (*select)(void *ctx, unsigned slot);
+    /** Exchange one byte. ack: wait for the device ACK after it. Returns 0
+     *  or a negative SIO error (-1 TX, -2 RX, -3 ACK timeout). Required. */
+    int (*xfer)(void *ctx, uint8_t tx, uint8_t *rx, int ack);
+    /** Release the selection. Required. */
+    void (*deselect)(void *ctx);
+    /** Busy-wait. Optional; used for poll cadence and settle times. */
+    void (*wait_us)(void *ctx, uint32_t microseconds);
+    /** Change the reload while selected. Optional; needed for fast rates. */
+    int (*set_baud)(void *ctx, uint16_t reload);
+    /** Wrapping 16-bit CPU/8 tick counter. Optional; used for timing. */
+    uint16_t (*ticks)(void *ctx);
+    /** Extended 32-bit CPU/8 tick counter. Optional. */
+    uint32_t (*ticks32)(void *ctx);
+    /** Receive length bytes by clocking zeros. Optional; without it the
+     *  clients fall back to xfer() per byte. On failure data may hold a
+     *  prefix and the caller must recover the transaction. */
     int (*receive_block)(void *ctx, uint8_t *data, uint32_t length, sio_block_ack_t ack);
-    /**< Optional zero-clocked receive; NULL uses per-byte exchanges. On failure,
-     * the buffer may contain a prefix. The caller must recover the transaction. */
-    void (*mark_block_ack)(void *ctx); /**< Optional profiling hook for availability ACK. */
 } sio_bus_t;
 
-/** @brief Legacy transport spelling, compatible with existing MCTest clients. */
-typedef sio_bus_t mc_link_t;
-typedef sio_block_ack_t mc_link_block_ack_t;
-#define MC_LINK_BLOCK_ACK_EACH SIO_BLOCK_ACK_EACH
-#define MC_LINK_BLOCK_ACK_LAST SIO_BLOCK_ACK_LAST
-#define MC_LINK_BLOCK_ACK_NONE SIO_BLOCK_ACK_NONE
-
 /**
- * @brief Obtain the built-in SIO0 transport; no initialization is performed.
- * @return Static, borrowed bus that delegates to SIO and Util.
- * @pre Call util_time_init() and sio_init() before using its callbacks.
- * @note Includes the shared, uninstrumented receive engine: EACH waits for RX
- * and ACK per byte; NONE waits for RX per byte; LAST starts the next byte only
- * after the preceding RX is ready and overlaps RX consumption with that shift.
- * LAST and NONE retain an 8 us block-end settle followed by a continuously
- * released ACK window of at least 3 us. All hardware waits are bounded.
- * @note LAST does not count individual ACK IRQ pulses. Custom transports may
- * implement LAST serially with a final-byte ACK check. Metadata/terminal ACK
- * rules remain the protocol client's responsibility.
+ * @brief Return the built-in SIO0 bus.
+ * @pre util_time_init() and sio_init() were called.
+ * @note All hardware waits are bounded (about 10 ms per status wait).
  */
 const sio_bus_t *sio_bus_default(void);
 
 #endif
-/* SPDX-License-Identifier: MIT */

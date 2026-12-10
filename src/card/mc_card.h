@@ -1,18 +1,19 @@
-#ifndef MC_CARD_H
-#define MC_CARD_H
-
-#include <stdint.h>
-#include "sio/transport.h"
-#include "mc_directory.h"
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file mc_card.h
  * @brief Synchronous Sony memory-card commands over a borrowed SIO bus.
  * @note Pass sio_bus_default() for hardware, or a custom bus for tracing/testing.
  * Initialize SIO/Util first. Slots are zero-based connectors 0/1. Commands
  * select at the standard rate and deselect after success or transfer failure.
  * No allocation, retries, BIOS event handling, or asynchronous state is used.
  */
+#ifndef PSX_CARD_MC_CARD_H
+#define PSX_CARD_MC_CARD_H
+
+#include <stdint.h>
+#include "sio/transport.h"
+#include "mc_directory.h"
+
 enum {
     MC_OK = 0, MC_TX = -1, MC_RX = -2, MC_ACK = -3, MC_REPLY = -4,
     MC_CHECKSUM = -5, MC_ADDRESS = -6, MC_VERIFY = -7, MC_ARGUMENT = -8,
@@ -60,4 +61,3 @@ int mc_card_get_id(const sio_bus_t *bus, unsigned slot, uint8_t id[4]);
 extern unsigned mc_card_failure_byte;
 
 #endif
-/* SPDX-License-Identifier: MIT */

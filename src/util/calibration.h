@@ -1,11 +1,6 @@
-#ifndef PSX_UTIL_CALIBRATION_H
-#define PSX_UTIL_CALIBRATION_H
-
-#include <stdbool.h>
-#include <stdint.h>
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file calibration.h
  * @brief Device-independent search for the smallest passing byte-valued setting.
  * The caller probes actual traffic at candidate and records pass/fail. The
  * search tests baseline, then minimum, then bisects a passing/failing bracket.
@@ -13,6 +8,11 @@
  * smaller one passes. Repeat and compare traffic in the caller's probe.
  * @note This module performs no hardware access, protocol I/O, or allocation.
  */
+#ifndef PSX_UTIL_CALIBRATION_H
+#define PSX_UTIL_CALIBRATION_H
+
+#include <stdbool.h>
+#include <stdint.h>
 
 /** @brief Caller-owned search state; fields are read-only between API calls. */
 typedef struct {
@@ -43,4 +43,3 @@ bool util_calibration_begin(util_calibration_t *state, uint8_t minimum, uint8_t 
 void util_calibration_record(util_calibration_t *state, bool passed);
 
 #endif
-/* SPDX-License-Identifier: MIT */

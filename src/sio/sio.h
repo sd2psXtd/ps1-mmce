@@ -1,12 +1,6 @@
-#ifndef PSX_SIO_H
-#define PSX_SIO_H
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file sio.h
  * @brief Polling SIO0 access for PS1 controllers and memory cards.
  *
  * Raw register accessors never wait. Transaction helpers require timer 2 at
@@ -17,6 +11,12 @@
  * Every selection restores the standard mode/rate and resets the FIFO.
  * If managing CPU I_STAT bit 7, clear it before writing CTRL ACKNOWLEDGE.
  */
+#ifndef PSX_SIO_H
+#define PSX_SIO_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 /** @brief Register masks and polling limits; combine masks within one register. */
 enum {
@@ -173,4 +173,3 @@ int sio_read(uint8_t *data, size_t length, sio_ack_t ack, size_t *completed);
 int sio_write(const uint8_t *data, size_t length, sio_ack_t ack, size_t *completed);
 
 #endif
-/* SPDX-License-Identifier: MIT */

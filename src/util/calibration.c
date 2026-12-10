@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file calibration.c
  * @brief Protocol-independent monotonic reload search.

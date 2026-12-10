@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file mc_card.c
  * @brief Sony memory-card packet validation and sector commands.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file sio.c
  * @brief SIO0 register configuration and synchronous exchanges.

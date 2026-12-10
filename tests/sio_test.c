@@ -1,4 +1,5 @@
-/** @file sio_test.c @brief Standalone register-model tests for the SDK engine. */
+/* SPDX-License-Identifier: MIT */
+/* Register-model tests of the SIO layer and the built-in bus. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -87,16 +88,16 @@ int main(void) {
     sio_init();
     assert(timer_mode == 0x200 && mode == 0xd && reload == 0x88);
     assert(sio_bit_rate(0xd, 0x11) == sio_bit_rate(0xd, 0x10));
-    assert(sio_select(NULL, 1) == 0 && (control & SIO_CTRL_PORT2));
-    assert(sio_select(NULL, 2) == SIO_INVALID);
+    assert(bus_select(NULL, 1) == 0 && (control & SIO_CTRL_PORT2));
+    assert(bus_select(NULL, 2) == SIO_INVALID);
 
-    for (unsigned policy = SIO_BLOCK_ACK_EACH; policy <= SIO_BLOCK_ACK_NONE; ++policy) {
+    for (unsigned policy = SIO_BLOCK_ACK_EACH; policy <= SIO_BLOCK_ACK_LAST; ++policy) {
         for (unsigned drain = 0; drain < 2; ++drain) {
             reset_peer();
             require_rx_drain = drain != 0;
             rx_delay = 20; /* Exercises the timed slow path, not immediate RX. */
             reload = 0x14;
-            assert(sio_receive_block(NULL, data, sizeof(data), (sio_block_ack_t)policy) == 0);
+            assert(bus_receive_block(NULL, data, sizeof(data), (sio_block_ack_t)policy) == 0);
             assert(sent == sizeof(data) && consumed == sent);
             assert(max_inflight == (policy == SIO_BLOCK_ACK_LAST && !drain ? 2 : 1));
             for (unsigned i = 0; i < sizeof(data); ++i)
@@ -107,23 +108,23 @@ int main(void) {
     reset_peer();
     rx_delay = 0;
     rx_stalled = true;
-    assert(sio_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_LAST) == SIO_RX_TIMEOUT);
+    assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_LAST) == SIO_RX_TIMEOUT);
     assert(sent == 1 && consumed == 0); /* Never refill before first RX-ready. */
     reset_peer();
     tx_stalled = true;
-    assert(sio_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_NONE) == SIO_TX_TIMEOUT);
+    assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_EACH) == SIO_TX_TIMEOUT);
     assert(sent == 0);
     reset_peer();
-    ack_stalled = true;
-    assert(sio_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_NONE) == SIO_ACK_TIMEOUT);
+    ack_stalled = true; /* The pipeline checks the ACK once, at the block end. */
+    assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_LAST) == SIO_ACK_TIMEOUT);
     assert(sent == sizeof(data) && consumed == sent);
 
     reset_peer();
     parity_error = true;
-    assert(sio_xfer(NULL, 0, &reply, false) == SIO_PARITY_ERROR);
-    assert(sio_receive_block(NULL, NULL, 1, SIO_BLOCK_ACK_LAST) == SIO_INVALID);
-    assert(sio_receive_block(NULL, data, 1, (sio_block_ack_t)99) == SIO_INVALID);
-    assert(sio_receive_block(NULL, NULL, 0, SIO_BLOCK_ACK_LAST) == 0);
+    assert(bus_xfer(NULL, 0, &reply, false) == SIO_PARITY_ERROR);
+    assert(bus_receive_block(NULL, NULL, 1, SIO_BLOCK_ACK_LAST) == SIO_INVALID);
+    assert(bus_receive_block(NULL, data, 1, (sio_block_ack_t)99) == SIO_INVALID);
+    assert(bus_receive_block(NULL, NULL, 0, SIO_BLOCK_ACK_LAST) == 0);
 
     reset_peer();
     assert(sio_exchange(NULL, data, sizeof(data), SIO_ACK_NONE, &completed) == 0);

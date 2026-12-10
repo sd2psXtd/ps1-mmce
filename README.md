@@ -90,16 +90,21 @@ fallback for older firmware and the fast transfer settings, are in
 | `PSX::Util` | `util/time.h`, `util/calibration.h` | Timer-2 time base, delays, rate calibration search |
 | `PSX::SIO` | `sio/sio.h`, `sio/transport.h` | SIO0 registers and rates, byte/block I/O, the default bus |
 | `PSX::Card` | `card/card.h` | Sony memory card sectors, IDs and directory chains |
-| `PSX::MMCE` | `mmce/mmce.h` (includes `mmce_fs.h`, `mcfs.h`) | MMCE controls, raw MMCE FS commands, stateful filesystem |
+| `PSX::MMCE` | `mmce/mmce.h` (includes `mmce_fs.h`, `mcfs.h`); `mmce/mmce_disc.h` (experimental) | MMCE controls, MMCE FS commands, stateful filesystem, disc images |
 
 Two API levels are available for MMCE storage:
 
-- **`mcfs_*`** (stateful): validates the device's capabilities, applies optional
-  speed settings from `.mmceps1/config.ini`, tracks file positions and recovers
-  failed reads automatically. Use this unless you need precise control.
-- **`mmce_fs_*`** (raw): one function per protocol command, including READ_AT and the
-  experimental disc image commands. Returns 0 when the exchange itself succeeded and
-  reports the device's result separately, so callers decide how to react.
+- **`mcfs_*`** (stateful, `mcfs.h`): validates the device's capabilities, splits
+  requests to the device limits and checks paths. `mcfs_set_speed()` selects a
+  faster payload rate; failed reads then fall back to slower settings
+  automatically. Use this unless you need precise control.
+- **`mmce_fs_*`** (per command, `mmce_fs.h`): one function per protocol command,
+  including READ_AT. Returns 0 when the exchange itself succeeded and reports the
+  device's result separately, so callers decide how to react. The experimental
+  disc image commands are declared separately in `mmce_disc.h`.
+
+Where a speed comes from (a calibration run, a settings file) is up to the
+application; the library does not read configuration files.
 
 All calls are synchronous and allocation-free. Headers document every contract
 (Doxygen: `doxygen Doxyfile`).
@@ -151,14 +156,14 @@ cmake --install build/install --prefix /path/to/sdk
 ```
 
 ```cmake
-find_package(ps1-mmce 1.1 CONFIG REQUIRED)   # CMAKE_PREFIX_PATH=/path/to/sdk
+find_package(ps1-mmce 1.0 CONFIG REQUIRED)   # CMAKE_PREFIX_PATH=/path/to/sdk
 target_link_libraries(my_app PRIVATE PSX::MMCE)
 ```
 
 **Any other build system:** add `src/` to the include path and compile the
 sources you need (`src/util/time.c`, `src/sio/sio.c`, `src/sio/transport.c`,
-`src/mmce/mmce.c`, `src/mmce/mmce_fs.c`; `mcfs.c` and `config.c` for the
-stateful layer; `src/card/*.c` for Sony cards). They compile with GCC and Clang
+`src/mmce/mmce.c`, `src/mmce/mmce_fs.c`; `mcfs.c` for the stateful layer;
+`mmce_disc.c` for the disc commands; `src/card/*.c` for Sony cards). They compile with GCC and Clang
 for MIPS-I, e.g. `--target=mipsel-none-elf -march=mips1 -ffreestanding`.
 Startup code and linker scripts remain yours.
 

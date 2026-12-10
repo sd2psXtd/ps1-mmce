@@ -1,138 +1,163 @@
-#ifndef MCFS_H
-#define MCFS_H
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
- * @brief Stateful MMCE filesystem API over staged MFS1 commands.
+ * @file mcfs.h
+ * @brief Stateful MMCE filesystem API on top of mmce_fs.h.
  *
- * Hides the device limits from callers: reads and writes are chunked to the
- * device's max transfer size, paths honor the reported device limit, seeks
- * take native 64-bit wire offsets, and directory/stat operations
- * are expressed with plain path strings.
+ * Splits reads and writes into requests the device accepts, checks paths
+ * against the device limit, and expresses directory and stat operations
+ * with plain path strings.
  *
- * Error convention: 0 = success, negative = client error (MMCE_FS_*),
- * positive = device result code (MMCE_FS_RESULT_*).
- * @note Borrows a SIO bus for its lifetime. Calls are synchronous, allocation-free,
- * and require exclusive ownership. Initialize first and reinitialize after a
- * device/card switch or reset. Output counts may be partial on failure/EOF.
+ * Return values: 0 on success, a negative client error (MMCE_FS_* or
+ * #MCFS_NOT_READY), or a positive device result (MMCE_FS_RESULT_*, for
+ * example MMCE_FS_RESULT_EOF or MMCE_FS_RESULT_NOT_FOUND).
+ *
+ * A context borrows its bus. Calls are synchronous and allocation-free and
+ * need exclusive use of the bus. Call mcfs_init() again after a card or
+ * channel switch or a device reset.
  */
+#ifndef PSX_MMCE_MCFS_H
+#define PSX_MMCE_MCFS_H
+
 #include <stdint.h>
 
-#include "mmce/mmce_fs.h"
+#include "mmce_fs.h"
 #include "sio/transport.h"
 
+/** @brief Origins of mcfs_seek(). */
 enum { MCFS_SEEK_SET = 0, MCFS_SEEK_CUR = 1, MCFS_SEEK_END = 2 };
 
-/* Longest path (and therefore name) the protocol carries, including NUL. */
+/** @brief Longest path (and so name) including the NUL. */
 enum { MCFS_NAME_MAX = MMCE_FS_MAX_PATH };
 
-typedef mmce_fs_capabilities_t mcfs_caps_t;
+/** @brief A call was made before a successful mcfs_init(). */
+enum { MCFS_NOT_READY = -6 };
 
-/** @brief Caller-owned context and cached capabilities. */
+/**
+ * @brief Caller-owned context. Read the fields, but change them only
+ * through the functions below.
+ */
 typedef struct mcfs {
-    const mc_link_t *link;
+    const sio_bus_t *bus;
     unsigned slot;
-    mcfs_caps_t caps;
-    int ready; /* 1 after a successful mcfs_init */
-    uint16_t read_reload; /**< Preferred read reload; metadata stays at 0x88. */
-    sio_block_ack_t read_ack; /**< Preferred payload policy, updated after recovery. */
-    int adaptive; /**< Configured initialization enables position-preserving retries. */
-    int config_loaded; /**< 1 when a valid .mmceps1/config.ini was loaded. */
+    mmce_fs_capabilities_t caps;
+    int ready;                 /**< 1 after a successful mcfs_init(). */
+    uint16_t reload;           /**< Payload reload of reads and writes. */
+    sio_block_ack_t read_ack;  /**< ACK policy of read payloads. */
+    int fallback;              /**< Retry failed reads at a slower speed. */
 } mcfs_t;
 
+/** @brief An open file. */
 typedef struct {
     uint8_t handle;
 } mcfs_file_t;
 
-/* An open directory. Also the readdir result: after mcfs_readdir, name,
-   type and size describe the current entry. */
+/**
+ * @brief An open directory. After mcfs_readdir() it also holds the current
+ * entry.
+ */
 typedef struct {
     uint8_t handle;
     char name[MCFS_NAME_MAX];
-    uint8_t type;
+    uint8_t type;   /**< MMCE_FS_TYPE_* */
     uint64_t size;
 } mcfs_dir_t;
 
+/** @brief Result of mcfs_stat(). */
 typedef struct {
-    uint8_t type;
+    uint8_t type;   /**< MMCE_FS_TYPE_* */
     uint64_t size;
 } mcfs_stat_t;
 
-/** @brief Initialize at 0x88/ACK EACH and load .mmceps1/config.ini on connector 0/1.
- * @note Missing or malformed configuration uses conservative defaults. Supports
- * [sio] factor=1, reload=2..0x88, and read_mode=pipeline/no_ack/ack_each.
- * Odd reloads are normalized down to the equivalent even divider. Configuration
- * is read and closed at standard speed before applying the preferred read policy.
- * @note Pass sio_bus_default() for hardware. All other calls fail with
- * MCFS_NOT_READY (-5) until this succeeds. Requires MFS1 1.0; other versions
- * return MMCE_FS_RESULT_UNSUPPORTED before any file commands. */
-int mcfs_init(mcfs_t *fs, const mc_link_t *link, unsigned slot);
-/** @brief Query capabilities without config loading or automatic read retries.
- * @note Uses the explicit per-slot mmce_fs_set_baud/read_ack settings. Intended
- * for calibration, protocol diagnostics, and callers managing their own recovery. */
-int mcfs_init_raw(mcfs_t *fs, const mc_link_t *link, unsigned slot);
-
-/** @brief Open nonempty path with MMCE_FS_OPEN_* flags into required file. */
-int mcfs_open(mcfs_t *fs, const char *path, unsigned mode, mcfs_file_t *file);
-/** @brief Close file; retain its handle on an ambiguous negative client error.
- * @note Validated OK, BAD_HANDLE or IO_ERROR releases the handle. */
-int mcfs_close(mcfs_t *fs, mcfs_file_t *file);
 /**
- * @brief Read using capability-bounded requests and advance the file position.
- * @param data Required for nonzero length; zero length is a no-op.
- * @param[out] received Optional count, zero initially, partial on failure/EOF.
- * @return Zero, negative client error, or positive device result including EOF.
- * @note Configured contexts retry transport/framing failures in order: pipeline,
- * serial NO ACK, ACK EACH, then reload +2 (up to 0x88), restarting the mode order.
- * Recovery aborts, restores the request's starting offset at standard speed, and
- * issues a NEW READ_FILE command. Failed attempt bytes are overwritten, not added
- * to received. Successful fallback settings remain in this context, not on disk.
- * Device errors/EOF are not retried. Raw contexts retain one-attempt semantics.
- * Payload corruption without a protocol error requires caller-side validation.
+ * @brief Query and check the capabilities on connector 0 or 1.
+ *
+ * Starts at the standard speed (reload 0x88, ACK EACH, fallback on).
+ * @return 0, a client error, or MMCE_FS_RESULT_UNSUPPORTED for a protocol
+ * version other than 1.0. Until it succeeds, other calls return
+ * #MCFS_NOT_READY.
+ */
+int mcfs_init(mcfs_t *fs, const sio_bus_t *bus, unsigned slot);
+
+/**
+ * @brief Set the speed of file payloads.
+ *
+ * Commands and metadata always run at the standard rate. Reads and writes
+ * switch to @p reload after the command header; reads use @p read_ack for
+ * their payload, writes always check every ACK.
+ * @param reload 2 to 0x88; odd values are rounded down to the equivalent
+ * even divider.
+ * @param read_ack SIO_BLOCK_ACK_EACH or SIO_BLOCK_ACK_LAST (pipeline).
+ * @param fallback Nonzero (the default): a read request that fails with a
+ * transport or reply error is aborted and its starting position restored;
+ * then it is sent again one step slower (pipeline -> ACK EACH, then reload
+ * + 2 up to 0x88), as long as a slower step is left. The slower setting
+ * stays in the context. Zero: one attempt, the failure is reported as is
+ * (for calibration). Writes are never retried.
+ * @return 0, #MCFS_NOT_READY or MMCE_FS_ARGUMENT.
+ */
+int mcfs_set_speed(mcfs_t *fs, uint16_t reload, sio_block_ack_t read_ack, int fallback);
+
+/** @brief Open a file with MMCE_FS_OPEN_* flags. */
+int mcfs_open(mcfs_t *fs, const char *path, unsigned mode, mcfs_file_t *file);
+/**
+ * @brief Close a file.
+ * @note The handle is released on result OK, BAD_HANDLE or IO_ERROR, and
+ * kept on a client error, when it is unknown whether the device closed it.
+ */
+int mcfs_close(mcfs_t *fs, mcfs_file_t *file);
+
+/**
+ * @brief Read and advance the file position.
+ * @param data Required unless @p length is 0.
+ * @param[out] received Optional; bytes stored, also on failure and EOF.
+ * @return 0, a client error, or a device result such as EOF.
+ * @note With fallback, a failed request counts no bytes: the position is
+ * restored to its start. Corruption without a protocol error is not
+ * detected; validate the data where it matters.
  */
 int mcfs_read(mcfs_t *fs, mcfs_file_t *file, void *data, uint32_t length,
               uint32_t *received);
+
 /**
- * @brief Write using capability-bounded requests and advance the file position.
- * @param data Required for nonzero length; zero length is a no-op.
- * @param[out] written Optional count, zero initially; sums validated storage
- * acceptance footers. On failure it excludes the uncertain current request.
- * @note Acceptance does not guarantee persistence after power loss. Never
- * automatically replay an interrupted write.
+ * @brief Write and advance the file position.
+ * @param data Required unless @p length is 0.
+ * @param[out] written Optional; bytes the device accepted. On failure the
+ * uncertain current request is not counted.
+ * @warning Never replay a failed write automatically. Acceptance does not
+ * imply power-loss durability.
  */
 int mcfs_write(mcfs_t *fs, mcfs_file_t *file, const void *data, uint32_t length,
                uint32_t *written);
+
 /**
- * @brief Seek with a signed 64-bit offset and MCFS_SEEK_* origin in one wire request.
- * @note The device validates the resulting position and reports RANGE on overflow
- * or a negative position. Absolute offsets and automatic recovery support 0..INT64_MAX.
+ * @brief Move the file position by a signed offset from an MCFS_SEEK_* origin.
+ * @note The device reports MMCE_FS_RESULT_RANGE for a negative or
+ * overflowing position.
  */
 int mcfs_seek(mcfs_t *fs, mcfs_file_t *file, int64_t offset, unsigned whence);
-/** @brief Store current position in required position. */
+/** @brief Get the file position. */
 int mcfs_tell(mcfs_t *fs, mcfs_file_t *file, uint64_t *position);
 
-/** @brief Open directory into required dir; empty path means root. */
+/** @brief Open a directory; "" is the root. */
 int mcfs_opendir(mcfs_t *fs, const char *path, mcfs_dir_t *dir);
-/** @brief Update dir's current entry on success; EOF is a positive return. */
+/** @brief Read the next entry into dir; MMCE_FS_RESULT_EOF after the last one. */
 int mcfs_readdir(mcfs_t *fs, mcfs_dir_t *dir);
-/** @brief Close directory; retain its handle on ambiguous negative errors.
- * @note Validated OK, BAD_HANDLE or IO_ERROR releases the handle. */
+/** @brief Close a directory. The handle is released as in mcfs_close(). */
 int mcfs_closedir(mcfs_t *fs, mcfs_dir_t *dir);
 
-/** @brief Look up required metadata by scanning parent; empty path means root. */
+/**
+ * @brief Get the type and size of a path; "" is the root.
+ * @note Scans the parent directory.
+ * @return MMCE_FS_RESULT_NOT_FOUND if there is no such entry.
+ */
 int mcfs_stat(mcfs_t *fs, const char *path, mcfs_stat_t *stat);
-/** @brief Remove file at nonempty path. */
+/** @brief Remove a file. */
 int mcfs_unlink(mcfs_t *fs, const char *path);
-/** @brief Create directory at nonempty path. */
+/** @brief Create a directory. */
 int mcfs_mkdir(mcfs_t *fs, const char *path);
-/** @brief Remove empty directory at nonempty path. */
+/** @brief Remove an empty directory. */
 int mcfs_rmdir(mcfs_t *fs, const char *path);
-/** @brief Rename nonempty source to nonempty destination. */
+/** @brief Rename or move a file or directory. */
 int mcfs_rename(mcfs_t *fs, const char *source, const char *destination);
 
-enum {
-    MCFS_NOT_READY = -5, /* mcfs_init not called / failed */
-};
-
 #endif
-/* SPDX-License-Identifier: MIT */

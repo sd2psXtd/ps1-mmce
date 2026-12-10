@@ -103,7 +103,7 @@ int main(void) {
     receive[22] = 0xff;
     assert(mmce_fs_get_capabilities(bus, 0, NULL, &result) == MMCE_FS_OK);
     assert(result == MMCE_FS_RESULT_OK && position == length && releases == 3);
-    assert(mcfs_init_raw(&fs, bus, 0) == 0 && fs.ready);
+    assert(mcfs_init(&fs, bus, 0) == 0 && fs.ready);
     assert(fs.caps.read_block_size == 256 && fs.caps.max_transfer == 4096);
     assert(position == length && releases == selections);
 

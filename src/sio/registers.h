@@ -1,16 +1,17 @@
-#ifndef PSX_SIO_REGISTERS_H
-#define PSX_SIO_REGISTERS_H
-
-#include <stdint.h>
-
+/* SPDX-License-Identifier: MIT */
 /**
- * @file
+ * @file registers.h
  * @brief Private SIO0 MMIO backend at uncached address 0xbf801040.
  * @note Tests may define REG8/REG16/REG32 as a set and override DATA/CTRL
  * accessors before inclusion. These macros perform no readiness checks.
  * DATA uses byte access for hardware/emulator compatibility; MODE/CTRL/BAUD
  * use halfwords and STAT uses a word. Public callers should use sio.h.
  */
+#ifndef PSX_SIO_REGISTERS_H
+#define PSX_SIO_REGISTERS_H
+
+#include <stdint.h>
+
 #ifndef REG8
 /** @brief Volatile byte lvalue at address a. */
 #define REG8(a) (*(volatile uint8_t *)(uintptr_t)(a))
@@ -43,4 +44,3 @@
 #endif
 
 #endif
-/* SPDX-License-Identifier: MIT */

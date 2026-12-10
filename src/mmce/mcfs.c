@@ -1,23 +1,382 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file mcfs.c
- * @brief Stateful handles, configuration, chunking and read recovery.
+ * @brief Stateful filesystem API: handles, chunking, speed and read recovery.
  */
 #include "mcfs.h"
-#include "config.h"
 
-/** @brief Find the last path separator without a libc dependency. */
-static const char *mcfs_last_slash(const char *path) {
-    const char *slash = 0;
-    while (*path) {
-        if (*path == '/')
-            slash = path;
-        ++path;
-    }
-    return slash;
+enum { STANDARD_RELOAD = 0x88, NO_HANDLE = 0xff };
+
+/** @brief Fold a client error and a device result into one return value. */
+static int combine(int error, uint8_t result) {
+    if (error)
+        return error;
+    return result == MMCE_FS_RESULT_OK ? 0 : (int)result;
 }
 
-/** @brief Compare two NUL-terminated names exactly. */
-static int mcfs_str_eq(const char *a, const char *b) {
+static int ready(const mcfs_t *fs) {
+    return fs && fs->ready;
+}
+
+/** @brief Whether a close released the handle (see mcfs_close()). */
+static int handle_released(int error, uint8_t result) {
+    return !error && (result == MMCE_FS_RESULT_OK || result == MMCE_FS_RESULT_BAD_HANDLE ||
+                      result == MMCE_FS_RESULT_IO_ERROR);
+}
+
+/**
+ * @brief Check a path against the device's limit.
+ * @return 0, MMCE_FS_ARGUMENT, or MMCE_FS_RESULT_NAME_TOO_LONG.
+ */
+static int check_path(const mcfs_t *fs, const char *path, int root_ok) {
+    uint32_t limit = fs->caps.max_path < MCFS_NAME_MAX ? fs->caps.max_path : MCFS_NAME_MAX;
+    uint32_t length = 1;
+
+    if (!path || (!root_ok && !*path))
+        return MMCE_FS_ARGUMENT;
+    for (; *path; ++path, ++length)
+        if (length == limit)
+            return MMCE_FS_RESULT_NAME_TOO_LONG;
+    return 0;
+}
+
+/* ---- Speed ---- */
+
+/** @brief Use the context's speed for the next payload command. */
+static void apply_speed(const mcfs_t *fs, sio_block_ack_t read_ack) {
+    mmce_fs_set_baud(fs->slot, fs->reload);
+    mmce_fs_set_read_ack(fs->slot, read_ack);
+}
+
+/** @brief Back to the standard rate for commands and metadata. */
+static void standard_speed(const mcfs_t *fs) {
+    mmce_fs_set_baud(fs->slot, STANDARD_RELOAD);
+    mmce_fs_set_read_ack(fs->slot, SIO_BLOCK_ACK_EACH);
+}
+
+/** @brief One step slower: pipeline to ACK EACH, then the next even reload. */
+static int slow_down(mcfs_t *fs) {
+    if (fs->read_ack == SIO_BLOCK_ACK_LAST)
+        fs->read_ack = SIO_BLOCK_ACK_EACH;
+    else if (fs->reload < STANDARD_RELOAD)
+        fs->reload = (uint16_t)(fs->reload + 2U);
+    else
+        return 0;
+    return 1;
+}
+
+int mcfs_init(mcfs_t *fs, const sio_bus_t *bus, unsigned slot) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    const mmce_fs_capabilities_t *caps;
+    int error;
+
+    if (!fs || !bus || slot > 1U)
+        return MMCE_FS_ARGUMENT;
+    fs->bus = bus;
+    fs->slot = slot;
+    fs->ready = 0;
+    fs->reload = STANDARD_RELOAD;
+    fs->read_ack = SIO_BLOCK_ACK_EACH;
+    fs->fallback = 1;
+    standard_speed(fs);
+
+    error = combine(mmce_fs_get_capabilities(bus, slot, &fs->caps, &result), result);
+    if (error)
+        return error;
+    caps = &fs->caps;
+    if (caps->version != MMCE_FS_PROTOCOL_VERSION)
+        return MMCE_FS_RESULT_UNSUPPORTED;
+    if (!caps->buffer_count || caps->read_block_size != MMCE_FS_BLOCK_SIZE ||
+        !caps->max_read_blocks || caps->max_read_blocks > MMCE_FS_MAX_READ_BLOCKS ||
+        !caps->max_transfer || caps->max_transfer > MMCE_FS_MAX_WRITE_TRANSFER ||
+        caps->max_path < 2U || caps->max_path > MMCE_FS_MAX_PATH ||
+        !caps->max_handles || (caps->flags & ~0x3fU))
+        return MMCE_FS_REPLY;
+    fs->ready = 1;
+    return 0;
+}
+
+int mcfs_set_speed(mcfs_t *fs, uint16_t reload, sio_block_ack_t read_ack, int fallback) {
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (reload < 2U || reload > STANDARD_RELOAD ||
+        (read_ack != SIO_BLOCK_ACK_EACH && read_ack != SIO_BLOCK_ACK_LAST))
+        return MMCE_FS_ARGUMENT;
+    fs->reload = (uint16_t)(reload & ~1U);
+    fs->read_ack = read_ack;
+    fs->fallback = fallback != 0;
+    return 0;
+}
+
+/* ---- Files ---- */
+
+int mcfs_open(mcfs_t *fs, const char *path, unsigned mode, mcfs_file_t *file) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    uint8_t handle = NO_HANDLE;
+    unsigned access = mode & 3U;
+    int error;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file || (mode & ~fs->caps.flags) || access == 3U)
+        return MMCE_FS_ARGUMENT;
+    /* Read-only opens cannot create, append or truncate; EXCLUSIVE needs CREATE. */
+    if (access == MMCE_FS_OPEN_READ &&
+        (mode & (MMCE_FS_OPEN_CREATE | MMCE_FS_OPEN_APPEND | MMCE_FS_OPEN_TRUNCATE)))
+        return MMCE_FS_ARGUMENT;
+    if ((mode & MMCE_FS_OPEN_EXCLUSIVE) && !(mode & MMCE_FS_OPEN_CREATE))
+        return MMCE_FS_ARGUMENT;
+    error = check_path(fs, path, 0);
+    if (error)
+        return error;
+    error = mmce_fs_open_file(fs->bus, fs->slot, (uint8_t)mode, path, &handle, &result);
+    file->handle = handle;
+    return combine(error, result);
+}
+
+int mcfs_close(mcfs_t *fs, mcfs_file_t *file) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    int error;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file)
+        return MMCE_FS_ARGUMENT;
+    error = mmce_fs_close_file(fs->bus, fs->slot, file->handle, &result);
+    if (handle_released(error, result))
+        file->handle = NO_HANDLE;
+    return combine(error, result);
+}
+
+/**
+ * @brief One READ_FILE request at the context's speed.
+ *
+ * With fallback enabled, a transport or reply error aborts the stream and
+ * restores the starting position, so the failed attempt counts no bytes.
+ * The request is then sent again one step slower, while one is left.
+ */
+static int read_request(mcfs_t *fs, mcfs_file_t *file, uint8_t *data, uint32_t length,
+                        uint32_t *received, uint8_t *result) {
+    uint64_t start = 0;
+    int error;
+
+    if (fs->fallback) {
+        error = mcfs_tell(fs, file, &start);
+        if (error)
+            return error;
+    }
+    for (;;) {
+        int recovery;
+
+        apply_speed(fs, fs->read_ack);
+        error = mmce_fs_read_file(fs->bus, fs->slot, file->handle, data, length, received,
+                                  result);
+        standard_speed(fs);
+        if (!error && *received > length)
+            error = MMCE_FS_REPLY;
+        if (!fs->fallback || (error != MMCE_FS_TRANSPORT && error != MMCE_FS_REPLY))
+            return error;
+
+        *received = 0;
+        recovery = mmce_fs_abort(fs->bus, fs->slot);
+        if (!recovery)
+            recovery = start > INT64_MAX ? MMCE_FS_RESULT_RANGE
+                                         : mcfs_seek(fs, file, (int64_t)start, MCFS_SEEK_SET);
+        if (recovery)
+            return recovery;
+        if (!slow_down(fs))
+            return error;
+    }
+}
+
+/** @brief Largest read request the device accepts. */
+static uint32_t read_chunk(const mcfs_t *fs) {
+    return (uint32_t)fs->caps.max_read_blocks * fs->caps.read_block_size;
+}
+
+int mcfs_read(mcfs_t *fs, mcfs_file_t *file, void *data, uint32_t length, uint32_t *received) {
+    uint32_t chunk;
+    uint32_t total = 0;
+
+    if (received)
+        *received = 0;
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file || (!data && length))
+        return MMCE_FS_ARGUMENT;
+    chunk = read_chunk(fs);
+    while (total < length) {
+        uint8_t result = MMCE_FS_RESULT_INTERNAL;
+        uint32_t got = 0;
+        int error;
+
+        if (chunk > length - total)
+            chunk = length - total;
+        error = read_request(fs, file, (uint8_t *)data + total, chunk, &got, &result);
+        total += got;
+        if (received)
+            *received = total;
+        if (error)
+            return error;
+        if (result != MMCE_FS_RESULT_OK)
+            return (int)result;
+        if (got == 0)
+            return MMCE_FS_REPLY;
+        /* A short chunk before the end: the file ended. */
+        if (got < chunk && total < length)
+            return MMCE_FS_RESULT_EOF;
+    }
+    return 0;
+}
+
+int mcfs_write(mcfs_t *fs, mcfs_file_t *file, const void *data, uint32_t length,
+               uint32_t *written) {
+    uint32_t chunk;
+    uint32_t total = 0;
+
+    if (written)
+        *written = 0;
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file || (!data && length))
+        return MMCE_FS_ARGUMENT;
+    chunk = fs->caps.max_transfer;
+    while (total < length) {
+        uint8_t result = MMCE_FS_RESULT_INTERNAL;
+        uint32_t put = 0;
+        int error;
+
+        if (chunk > length - total)
+            chunk = length - total;
+        apply_speed(fs, SIO_BLOCK_ACK_EACH);
+        error = mmce_fs_write_file(fs->bus, fs->slot, file->handle,
+                                   (const uint8_t *)data + total, chunk, &put, &result);
+        standard_speed(fs);
+        if (!error && put > chunk)
+            error = MMCE_FS_REPLY;
+        if (!error)
+            total += put;
+        if (written)
+            *written = total;
+        if (error)
+            return error;
+        if (result != MMCE_FS_RESULT_OK)
+            return (int)result;
+        if (put == 0)
+            return MMCE_FS_REPLY;
+    }
+    return 0;
+}
+
+int mcfs_seek(mcfs_t *fs, mcfs_file_t *file, int64_t offset, unsigned whence) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    uint64_t position;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file || whence > MCFS_SEEK_END)
+        return MMCE_FS_ARGUMENT;
+    /* Rejected locally, so a failed seek leaves the position untouched. */
+    if (whence == MCFS_SEEK_SET && offset < 0)
+        return MMCE_FS_RESULT_RANGE;
+    return combine(mmce_fs_seek_file(fs->bus, fs->slot, file->handle, offset, (uint8_t)whence,
+                                     &position, &result),
+                   result);
+}
+
+int mcfs_tell(mcfs_t *fs, mcfs_file_t *file, uint64_t *position) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!file || !position)
+        return MMCE_FS_ARGUMENT;
+    return combine(mmce_fs_seek_file(fs->bus, fs->slot, file->handle, 0, MCFS_SEEK_CUR,
+                                     position, &result),
+                   result);
+}
+
+/* ---- Directories ---- */
+
+int mcfs_opendir(mcfs_t *fs, const char *path, mcfs_dir_t *dir) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    uint8_t handle = NO_HANDLE;
+    int error;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!dir)
+        return MMCE_FS_ARGUMENT;
+    error = check_path(fs, path, 1);
+    if (error)
+        return error;
+    dir->name[0] = 0;
+    dir->type = MMCE_FS_TYPE_FILE;
+    dir->size = 0;
+    error = mmce_fs_open_dir(fs->bus, fs->slot, path, &handle, &result);
+    dir->handle = handle;
+    return combine(error, result);
+}
+
+int mcfs_readdir(mcfs_t *fs, mcfs_dir_t *dir) {
+    mmce_fs_dir_entry_t entry;
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    int error;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!dir)
+        return MMCE_FS_ARGUMENT;
+    error = combine(mmce_fs_read_dir(fs->bus, fs->slot, dir->handle, &entry, dir->name,
+                                     MCFS_NAME_MAX, &result),
+                    result);
+    if (!error) {
+        dir->type = entry.type;
+        dir->size = entry.size;
+    }
+    return error;
+}
+
+int mcfs_closedir(mcfs_t *fs, mcfs_dir_t *dir) {
+    uint8_t result = MMCE_FS_RESULT_INTERNAL;
+    int error;
+
+    if (!ready(fs))
+        return MCFS_NOT_READY;
+    if (!dir)
+        return MMCE_FS_ARGUMENT;
+    error = mmce_fs_close_dir(fs->bus, fs->slot, dir->handle, &result);
+    if (handle_released(error, result))
+        dir->handle = NO_HANDLE;
+    return combine(error, result);
+}
+
+/** @brief Split "a/b/c" into the parent "a/b" and the name "c". */
+static int split_path(const char *path, char parent[MCFS_NAME_MAX], char name[MCFS_NAME_MAX]) {
+    const char *slash = 0;
+    unsigned i;
+
+    for (const char *p = path; *p; ++p)
+        if (*p == '/')
+            slash = p;
+    if (!slash) {
+        parent[0] = 0;
+    } else {
+        unsigned parent_length = (unsigned)(slash - path);
+        if (parent_length >= MCFS_NAME_MAX)
+            return MMCE_FS_RESULT_NAME_TOO_LONG;
+        for (i = 0; i < parent_length; ++i)
+            parent[i] = path[i];
+        parent[i] = 0;
+        path = slash + 1;
+    }
+    for (i = 0; i < MCFS_NAME_MAX - 1U && path[i]; ++i)
+        name[i] = path[i];
+    name[i] = 0;
+    return 0;
+}
+
+static int same_name(const char *a, const char *b) {
     while (*a && *a == *b) {
         ++a;
         ++b;
@@ -25,429 +384,14 @@ static int mcfs_str_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-/** @brief Combine transport status and device result into the stateful convention. */
-static int finish(int client_error, uint8_t device_result) {
-    if (client_error != MMCE_FS_OK)
-        return client_error;
-    return device_result == MMCE_FS_RESULT_OK ? 0 : (int)device_result;
-}
-
-static int not_ready(const mcfs_t *fs) {
-    return !fs || !fs->ready;
-}
-
-static uint32_t write_chunk_limit(const mcfs_t *fs) {
-    uint32_t limit = fs->caps.max_transfer;
-    return limit < 4096U ? limit : 4096U;
-}
-
-static uint32_t read_chunk_limit(const mcfs_t *fs) {
-    uint32_t blocks = fs->caps.max_read_blocks;
-    uint32_t block_size = fs->caps.read_block_size;
-    return blocks && block_size && blocks <= UINT32_MAX / block_size ? blocks * block_size : 0U;
-}
-
-static int check_path(const mcfs_t *fs, const char *path, int allow_root) {
-    uint32_t limit;
-    uint32_t length = 1;
-
-    if (!path || (!allow_root && !*path))
-        return MMCE_FS_ARGUMENT;
-    if (!*path)
-        return 0;
-    limit = fs->caps.max_path;
-    if (limit > MCFS_NAME_MAX)
-        limit = MCFS_NAME_MAX;
-    while (*path++) {
-        if (length == limit)
-            return MMCE_FS_RESULT_NAME_TOO_LONG;
-        ++length;
-    }
-    return 0;
-}
-
-int mcfs_init_raw(mcfs_t *fs, const mc_link_t *link, unsigned slot) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (!fs || slot > 1U || !link || !link->select || !link->xfer || !link->deselect)
-        return MMCE_FS_ARGUMENT;
-    fs->link = link;
-    fs->slot = slot;
-    fs->ready = 0;
-    fs->read_reload = 0x88U;
-    fs->read_ack = SIO_BLOCK_ACK_EACH;
-    fs->adaptive = 0;
-    fs->config_loaded = 0;
-    {
-        uint8_t *raw = (uint8_t *)&fs->caps;
-        for (unsigned i = 0; i < sizeof(fs->caps); ++i)
-            raw[i] = 0;
-    }
-    error = mmce_fs_get_capabilities(link, slot, &fs->caps, &result);
-    if (error != MMCE_FS_OK || result != MMCE_FS_RESULT_OK)
-        return error != MMCE_FS_OK ? error : (int)result;
-    if (fs->caps.version != MMCE_FS_PROTOCOL_VERSION)
-        return MMCE_FS_RESULT_UNSUPPORTED;
-    if (!fs->caps.buffer_count || fs->caps.read_block_size != MMCE_FS_BLOCK_SIZE ||
-        !fs->caps.max_read_blocks || fs->caps.max_read_blocks > MMCE_FS_MAX_READ_BLOCKS ||
-        !fs->caps.max_transfer || fs->caps.max_transfer > MMCE_FS_MAX_WRITE_TRANSFER ||
-        fs->caps.max_path < 2U || fs->caps.max_path > MMCE_FS_MAX_PATH ||
-        !fs->caps.max_handles || (fs->caps.flags & ~0x3fU))
-        return MMCE_FS_REPLY;
-    fs->ready = 1;
-    return 0;
-}
-
-static void standard_rate(const mcfs_t *fs) {
-    mmce_fs_set_baud(fs->slot, 0x88U);
-    mmce_fs_set_read_ack(fs->slot, SIO_BLOCK_ACK_EACH);
-}
-
-/** @brief Read optional configuration conservatively and close its handle on every outcome. */
-static int load_config(mcfs_t *fs) {
-    char text[514];
-    mcfs_file_t file;
-    uint8_t handle = 0xffU;
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    uint32_t received = 0;
-    int error;
-    int cleanup = 0;
-    int recovery;
-
-    error = mmce_fs_open_file(fs->link, fs->slot, MMCE_FS_OPEN_READ,
-                             ".mmceps1/config.ini", &handle, &result);
-    error = finish(error, result);
-    if (error == MMCE_FS_RESULT_NOT_FOUND && handle == 0xffU) {
-        error = 0;
-    } else if (!error) {
-        file.handle = handle;
-        error = mcfs_read(fs, &file, text, sizeof(text) - 1U, &received);
-        if (error == MMCE_FS_RESULT_EOF)
-            error = 0;
-    }
-    if (error < 0)
-        cleanup = mmce_fs_abort(fs->link, fs->slot);
-    if (!cleanup && handle != 0xffU) {
-        cleanup = mmce_fs_close_file(fs->link, fs->slot, handle, &result);
-        cleanup = finish(cleanup, result);
-        if (cleanup < 0) {
-            recovery = mmce_fs_abort(fs->link, fs->slot);
-            if (!recovery) {
-                recovery = mmce_fs_close_file(fs->link, fs->slot, handle, &result);
-                recovery = finish(recovery, result);
-                if (recovery == MMCE_FS_RESULT_BAD_HANDLE)
-                    recovery = 0;
-            }
-            if (recovery)
-                cleanup = recovery;
-        }
-    }
-    if (!error && !cleanup && handle != 0xffU && received < sizeof(text) - 1U) {
-        text[received] = 0;
-        fs->config_loaded = mmce_config_parse(text, &fs->read_reload, &fs->read_ack);
-    }
-    if (cleanup)
-        error = cleanup;
-    return error;
-}
-
-int mcfs_init(mcfs_t *fs, const mc_link_t *link, unsigned slot) {
-    int error;
-
-    mmce_fs_set_baud(slot, 0x88U);
-    mmce_fs_set_read_ack(slot, SIO_BLOCK_ACK_EACH);
-    error = mcfs_init_raw(fs, link, slot);
-    if (!error)
-        error = load_config(fs);
-    if (!error)
-        fs->adaptive = 1;
-    if (fs && error)
-        fs->ready = 0;
-    return error;
-}
-
-int mcfs_open(mcfs_t *fs, const char *path, unsigned mode, mcfs_file_t *file) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL, handle = 0xff;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!file)
-        return MMCE_FS_ARGUMENT;
-    if ((mode & ~fs->caps.flags) || (mode & 3U) == 3U ||
-        (!(mode & 3U) && (mode & (MMCE_FS_OPEN_CREATE | MMCE_FS_OPEN_APPEND | MMCE_FS_OPEN_TRUNCATE))) ||
-        ((mode & MMCE_FS_OPEN_EXCLUSIVE) && !(mode & MMCE_FS_OPEN_CREATE)))
-        return MMCE_FS_ARGUMENT;
-    error = check_path(fs, path, 0);
-    if (error)
-        return error;
-    error = mmce_fs_open_file(fs->link, fs->slot, (uint8_t)mode, path, &handle, &result);
-    file->handle = handle;
-    return finish(error, result);
-}
-
-int mcfs_close(mcfs_t *fs, mcfs_file_t *file) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs) || !file)
-        return fs && fs->ready ? MMCE_FS_ARGUMENT : MCFS_NOT_READY;
-    error = mmce_fs_close_file(fs->link, fs->slot, file->handle, &result);
-    if (!error && (result == MMCE_FS_RESULT_OK || result == MMCE_FS_RESULT_BAD_HANDLE ||
-                   result == MMCE_FS_RESULT_IO_ERROR))
-        file->handle = 0xff;
-    return finish(error, result);
-}
-
-/** @brief Downgrade payload policy before advancing to the next even reload. */
-static int slower_read(mcfs_t *fs) {
-    int available = 1;
-
-    if (fs->read_ack == SIO_BLOCK_ACK_LAST) {
-        fs->read_ack = SIO_BLOCK_ACK_NONE;
-    } else if (fs->read_ack == SIO_BLOCK_ACK_NONE) {
-        fs->read_ack = SIO_BLOCK_ACK_EACH;
-    } else if (fs->read_reload < 0x88U) {
-        fs->read_reload = (uint16_t)(fs->read_reload + 2U);
-        fs->read_ack = SIO_BLOCK_ACK_LAST;
-    } else {
-        available = 0;
-    }
-    return available;
-}
-
-/** @brief Retry a read only after checked ABORT and restoration of its 64-bit starting position. */
-static int read_request(mcfs_t *fs, mcfs_file_t *file, uint8_t *data,
-                        uint32_t length, uint32_t *received, uint8_t *result) {
-    uint64_t start = 0;
-    uint32_t got = 0;
-    int error = 0;
-    int recovery;
-    int retry = 1;
-
-    if (fs->adaptive) {
-        standard_rate(fs);
-        error = mcfs_tell(fs, file, &start);
-    }
-    while (!error && retry) {
-        if (fs->adaptive) {
-            mmce_fs_set_baud(fs->slot, fs->read_reload);
-            mmce_fs_set_read_ack(fs->slot, fs->read_ack);
-        }
-        /* Every attempt submits a fresh READ_FILE, including recovered requests. */
-        error = mmce_fs_read_file(fs->link, fs->slot, file->handle,
-                                 data, length, &got, result);
-        if (!error && got > length)
-            error = MMCE_FS_REPLY;
-        retry = fs->adaptive && (error == MMCE_FS_TRANSPORT || error == MMCE_FS_REPLY);
-        if (fs->adaptive)
-            standard_rate(fs);
-        if (retry) {
-            recovery = mmce_fs_abort(fs->link, fs->slot);
-            if (!recovery && start > INT64_MAX)
-                recovery = MMCE_FS_RESULT_RANGE;
-            if (!recovery)
-                recovery = mcfs_seek(fs, file, (int64_t)start, MCFS_SEEK_SET);
-            got = 0;
-            if (recovery)
-                error = recovery;
-            else if (slower_read(fs))
-                error = 0;
-        }
-    }
-    *received = got;
-    return error;
-}
-
-int mcfs_read(mcfs_t *fs, mcfs_file_t *file, void *data, uint32_t length, uint32_t *received) {
-    uint32_t total = 0;
-    uint32_t chunk;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    chunk = read_chunk_limit(fs);
-    if (!chunk)
-        return MMCE_FS_REPLY;
-    if (received)
-        *received = 0;
-    if (!file || (!data && length))
-        return MMCE_FS_ARGUMENT;
-
-    while (total < length) {
-        uint32_t remaining = length - total;
-        uint32_t got = 0;
-        uint8_t result = MMCE_FS_RESULT_INTERNAL;
-        int error;
-
-        if (remaining < chunk)
-            chunk = remaining;
-        error = read_request(fs, file, (uint8_t *)data + total, chunk, &got, &result);
-        if (got > chunk)
-            error = MMCE_FS_REPLY;
-        total += got;
-        if (received)
-            *received = total;
-        if (error != MMCE_FS_OK)
-            return error;
-        if (result != MMCE_FS_RESULT_OK)
-            return (int)result;
-        if (got == 0)
-            return MMCE_FS_REPLY;
-        if (total < length) {
-            /* Short chunk before the end: stream hit EOF. */
-            if (got < chunk)
-                return MMCE_FS_RESULT_EOF;
-        }
-    }
-    if (received)
-        *received = total;
-    return 0;
-}
-
-int mcfs_write(mcfs_t *fs, mcfs_file_t *file, const void *data, uint32_t length, uint32_t *written) {
-    uint32_t total = 0;
-    uint32_t chunk;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    chunk = write_chunk_limit(fs);
-    if (written)
-        *written = 0;
-    if (!file || (!data && length))
-        return MMCE_FS_ARGUMENT;
-
-    while (total < length) {
-        uint32_t remaining = length - total;
-        uint32_t put = 0;
-        uint8_t result = MMCE_FS_RESULT_INTERNAL;
-        int error;
-
-        if (remaining < chunk)
-            chunk = remaining;
-        error = mmce_fs_write_file(fs->link, fs->slot, file->handle,
-                                   (const uint8_t *)data + total, chunk, &put, &result);
-        if (put > chunk)
-            error = MMCE_FS_REPLY;
-        total += put;
-        if (written)
-            *written = total;
-        if (error != MMCE_FS_OK)
-            return error;
-        if (result != MMCE_FS_RESULT_OK) {
-            return (int)result;
-        }
-        if (put == 0)
-            return MMCE_FS_REPLY;
-    }
-    if (written)
-        *written = total;
-    return 0;
-}
-
-int mcfs_seek(mcfs_t *fs, mcfs_file_t *file, int64_t offset, unsigned whence) {
-    uint64_t position = 0;
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!file || whence > MCFS_SEEK_END)
-        return MMCE_FS_ARGUMENT;
-    /* A SET to a negative position can be rejected without touching the
-       device, so a failed seek leaves the position untouched. */
-    if (whence == MCFS_SEEK_SET && offset < 0)
-        return MMCE_FS_RESULT_RANGE;
-
-    error = mmce_fs_seek_file(fs->link, fs->slot, file->handle, offset,
-                              (uint8_t)whence, &position, &result);
-    return finish(error, result);
-}
-
-int mcfs_tell(mcfs_t *fs, mcfs_file_t *file, uint64_t *position) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!file || !position)
-        return MMCE_FS_ARGUMENT;
-    error = mmce_fs_seek_file(fs->link, fs->slot, file->handle, 0, MCFS_SEEK_CUR, position, &result);
-    if (error != MMCE_FS_OK)
-        return error;
-    if (result != MMCE_FS_RESULT_OK)
-        return (int)result;
-    return 0;
-}
-
-int mcfs_opendir(mcfs_t *fs, const char *path, mcfs_dir_t *dir) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL, handle = 0xff;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!dir)
-        return MMCE_FS_ARGUMENT;
-    error = check_path(fs, path, 1);
-    if (error)
-        return error;
-    dir->handle = 0xff;
-    dir->name[0] = 0;
-    dir->type = MMCE_FS_TYPE_FILE;
-    dir->size = 0;
-    error = mmce_fs_open_dir(fs->link, fs->slot, path, &handle, &result);
-    dir->handle = handle;
-    return finish(error, result);
-}
-
-int mcfs_readdir(mcfs_t *fs, mcfs_dir_t *dir) {
-    mmce_fs_dir_entry_t entry = { 0, 0, 0 };
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!dir)
-        return MMCE_FS_ARGUMENT;
-    error = mmce_fs_read_dir(fs->link, fs->slot, dir->handle, &entry, dir->name,
-                             MCFS_NAME_MAX, &result);
-    if (error != MMCE_FS_OK)
-        return error;
-    if (result != MMCE_FS_RESULT_OK)
-        return (int)result; /* EOF or error */
-    dir->type = entry.type;
-    dir->size = entry.size;
-    return 0;
-}
-
-int mcfs_closedir(mcfs_t *fs, mcfs_dir_t *dir) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    if (!dir)
-        return MMCE_FS_ARGUMENT;
-    error = mmce_fs_close_dir(fs->link, fs->slot, dir->handle, &result);
-    if (!error && (result == MMCE_FS_RESULT_OK || result == MMCE_FS_RESULT_BAD_HANDLE ||
-                   result == MMCE_FS_RESULT_IO_ERROR))
-        dir->handle = 0xff;
-    return finish(error, result);
-}
-
-/**
- * @brief Resolve metadata by scanning the parent directory and checking cleanup.
- * @note The empty root path exists without an on-wire directory lookup.
- */
 int mcfs_stat(mcfs_t *fs, const char *path, mcfs_stat_t *stat) {
-    const char *slash;
     char parent[MCFS_NAME_MAX];
     char name[MCFS_NAME_MAX];
     mcfs_dir_t dir;
     int error;
     int cleanup;
 
-    if (not_ready(fs))
+    if (!ready(fs))
         return MCFS_NOT_READY;
     if (!stat)
         return MMCE_FS_ARGUMENT;
@@ -456,117 +400,81 @@ int mcfs_stat(mcfs_t *fs, const char *path, mcfs_stat_t *stat) {
         return error;
     stat->type = MMCE_FS_TYPE_FILE;
     stat->size = 0;
-
-    if (!path || !*path) {
+    if (!*path) {
         stat->type = MMCE_FS_TYPE_DIRECTORY;
         return 0;
     }
-
-    slash = mcfs_last_slash(path);
-    if (!slash) {
-        /* Copying at most MCFS_NAME_MAX-1 bytes keeps name NUL-safe. */
-        unsigned i;
-        for (i = 0; i < MCFS_NAME_MAX - 1 && path[i]; ++i)
-            name[i] = path[i];
-        name[i] = 0;
-        parent[0] = 0;
-    } else {
-        unsigned i;
-        unsigned parent_length = (unsigned)(slash - path);
-        if (parent_length >= MCFS_NAME_MAX)
-            return MMCE_FS_RESULT_NAME_TOO_LONG;
-        for (i = 0; i < parent_length; ++i)
-            parent[i] = path[i];
-        parent[i] = 0;
-        for (i = 0; i < MCFS_NAME_MAX - 1 && slash[1 + i]; ++i)
-            name[i] = slash[1 + i];
-        name[i] = 0;
-    }
-
-    error = mcfs_opendir(fs, parent, &dir);
-    if (error != 0)
+    error = split_path(path, parent, name);
+    if (!error)
+        error = mcfs_opendir(fs, parent, &dir);
+    if (error)
         return error;
 
-    for (;;) {
-        error = mcfs_readdir(fs, &dir);
-        if (error != 0) {
-            break;
-        }
-        if (mcfs_str_eq(dir.name, name)) {
+    while ((error = mcfs_readdir(fs, &dir)) == 0) {
+        if (same_name(dir.name, name)) {
             stat->type = dir.type;
             stat->size = dir.size;
             break;
         }
     }
+    /* Close the directory on every outcome; abort first if the scan broke
+       off mid-transfer. */
     if (error < 0) {
-        cleanup = mmce_fs_abort(fs->link, fs->slot);
+        cleanup = mmce_fs_abort(fs->bus, fs->slot);
         if (cleanup)
             return cleanup;
     }
     cleanup = mcfs_closedir(fs, &dir);
     if (cleanup < 0) {
-        int recovery = mmce_fs_abort(fs->link, fs->slot);
-        if (!recovery)
-            recovery = mcfs_closedir(fs, &dir);
-        if (recovery && recovery != MMCE_FS_RESULT_BAD_HANDLE)
-            return recovery;
+        cleanup = mmce_fs_abort(fs->bus, fs->slot);
+        if (!cleanup)
+            cleanup = mcfs_closedir(fs, &dir);
+        if (cleanup == MMCE_FS_RESULT_BAD_HANDLE)
+            cleanup = 0;
     }
     if (cleanup)
         return cleanup;
     return error == MMCE_FS_RESULT_EOF ? MMCE_FS_RESULT_NOT_FOUND : error;
 }
 
-int mcfs_unlink(mcfs_t *fs, const char *path) {
+/** @brief A path command with a result. */
+typedef int (*path_command_t)(const sio_bus_t *bus, unsigned slot, const char *path,
+                              uint8_t *result);
+
+static int run_path(mcfs_t *fs, path_command_t command, const char *path) {
     uint8_t result = MMCE_FS_RESULT_INTERNAL;
     int error;
 
-    if (not_ready(fs))
+    if (!ready(fs))
         return MCFS_NOT_READY;
     error = check_path(fs, path, 0);
     if (error)
         return error;
-    error = mmce_fs_remove_file(fs->link, fs->slot, path, &result);
-    return finish(error, result);
+    return combine(command(fs->bus, fs->slot, path, &result), result);
+}
+
+int mcfs_unlink(mcfs_t *fs, const char *path) {
+    return run_path(fs, mmce_fs_remove_file, path);
 }
 
 int mcfs_mkdir(mcfs_t *fs, const char *path) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    error = check_path(fs, path, 0);
-    if (error)
-        return error;
-    error = mmce_fs_create_dir(fs->link, fs->slot, path, &result);
-    return finish(error, result);
+    return run_path(fs, mmce_fs_create_dir, path);
 }
 
 int mcfs_rmdir(mcfs_t *fs, const char *path) {
-    uint8_t result = MMCE_FS_RESULT_INTERNAL;
-    int error;
-
-    if (not_ready(fs))
-        return MCFS_NOT_READY;
-    error = check_path(fs, path, 0);
-    if (error)
-        return error;
-    error = mmce_fs_remove_dir(fs->link, fs->slot, path, &result);
-    return finish(error, result);
+    return run_path(fs, mmce_fs_remove_dir, path);
 }
 
 int mcfs_rename(mcfs_t *fs, const char *source, const char *destination) {
     uint8_t result = MMCE_FS_RESULT_INTERNAL;
     int error;
 
-    if (not_ready(fs))
+    if (!ready(fs))
         return MCFS_NOT_READY;
     error = check_path(fs, source, 0);
+    if (!error)
+        error = check_path(fs, destination, 0);
     if (error)
         return error;
-    error = check_path(fs, destination, 0);
-    if (error)
-        return error;
-    error = mmce_fs_rename(fs->link, fs->slot, source, destination, &result);
-    return finish(error, result);
+    return combine(mmce_fs_rename(fs->bus, fs->slot, source, destination, &result), result);
 }

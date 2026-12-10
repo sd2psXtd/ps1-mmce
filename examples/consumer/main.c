@@ -1,4 +1,5 @@
-/** @file main.c @brief Installed-package smoke test; no hardware access. */
+/* SPDX-License-Identifier: MIT */
+/* Installed-package smoke test; no hardware access. */
 #include "card/card.h"
 #include "mmce/mmce.h"
 #include "sio/sio.h"

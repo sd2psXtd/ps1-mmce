@@ -11,12 +11,11 @@ spellings. All four libraries are C11, freestanding, synchronous and allocation-
 | `PSX::Util` | `util/time.*`, `util/calibration.*` | Timer-2 sampling/delays and generic rate-boundary search |
 | `PSX::SIO` | `sio/sio.*`, `sio/transport.*` | SIO0 registers, configuration, byte/buffer I/O, default bus |
 | `PSX::Card` | `card/mc_card.*`, `card/mc_directory.*`, `card/card.h` | Sony read/write/ID, sector geometry and directory chains |
-| `PSX::MMCE` | `mmce/mmce.*`, `mmce/mmce_fs.*`, `mmce/mcfs.*` | MMCE controls, raw protocol and stateful filesystem |
+| `PSX::MMCE` | `mmce/mmce.*`, `mmce/mmce_fs.*`, `mmce/mmce_disc.*`, `mmce/mcfs.*` | MMCE controls, MMCE FS commands, disc commands (experimental), stateful filesystem |
 
 Util ← SIO ← Card and MMCE. MMCE does not depend on Card, the BIOS, a GPU, or the
-tester. `fs/mcfs.h` and `card/mmce_fs.h` are forwarding compatibility headers.
-`mmce/config.*`, `sio/registers.h`, `sio/transaction.h` and `sio/engine.inc` are
-private implementation files and are not installed as public APIs.
+tester. `mmce/mfs_wire.h`, `sio/registers.h` and `sio/transaction.h` are private
+implementation headers and are not installed.
 
 ## Runtime ownership
 
@@ -28,22 +27,20 @@ differences; sample at least every ~15.48 ms, including inside long callbacks.
 The caller arbitrates SIO0 and CPU controller interrupts. The SDK does not shut
 down DMA/SPU, disable the CPU IRQ mask, or arbitrate BIOS pad/card handlers. Select
 and deselect surround a whole protocol transaction, not every byte. Polling is
-non-reentrant; one owner may operate on the bus at a time. Per-slot baud/read
-policy and diagnostic variables are shared state, not independent driver instances.
+non-reentrant; one owner may operate on the bus at a time. The per-slot payload
+reload, read ACK policy and fast ACK flag are shared state, not independent driver
+instances.
 
-`sio_bus_t` is the transport seam (`mc_link_t` is its compatibility alias). Required
+`sio_bus_t` is the transport seam. Required
 callbacks are select, byte exchange and deselect; optional hooks provide delay,
 baud, clocks and block reception. A failed select must leave the custom bus clean:
 the protocols deselect only successful selections. Custom callbacks must be bounded.
 Stream sinks run while selected and must not use SIO or re-enter the filesystem.
 
-## Shared transfer engine
+## Default transport
 
-`sio/engine.inc` is compiled into the default transport with `SIO_ENGINE_PROFILE=0`.
-MCTest includes the same engine with profiling levels 1/2; there is no second
-hardware implementation. Profile zero removes tester counters/traces at compile
-time. This private source-level integration requires a source checkout, not just
-installed archives; ordinary consumers use `sio_bus_default()`.
+`sio/transport.c` implements `sio_bus_default()`. It has no tracing or profiling;
+a diagnostic tool that needs them supplies its own `sio_bus_t`.
 
 Byte exchange checks RX-ready before reading DATA and treats device ACK as a
 separate readiness condition. Status waits have a short polling path followed
@@ -52,12 +49,12 @@ by bounded timer-based waits. Standard speed retains a 3 µs inter-byte guard.
 Block policies:
 
 * EACH: one TX/RX and ACK check at a time.
-* NONE: one TX/RX at a time, no individual payload ACK check.
-* LAST: prime one TX; observe RX-ready, then queue the next TX before consuming
-  ready RX only if that same status snapshot says TX-ready. Otherwise drain RX
-  before waiting for TX. Maximum two in flight; no extra clock after the last byte.
+* LAST (pipeline): prime one TX; observe RX-ready, then queue the next TX before
+  consuming ready RX only if that same status snapshot says TX-ready. Otherwise
+  drain RX before waiting for TX. Maximum two in flight; no extra clock after the
+  last byte.
 
-NONE/LAST preserve 8 µs end settling and require ACK to remain high for 13 CPU/8
+LAST ends with 8 µs settling and requires ACK to remain high for 13 CPU/8
 ticks (~3 µs), within a bounded timeout. Never clear the final ACK latch after RX.
 Individual ACK pulses cannot reliably be counted using a coalescing latch while
 two bytes overlap. A custom bus without `receive_block` uses serial fallback.
@@ -76,7 +73,7 @@ Sony card commands and from command `28` filesystem framing. The numbering
 follows the PS1 Game ID transmission specification and the sd2psXtd firmware;
 reply shapes of older firmware are accepted (see the control document).
 
-## Raw filesystem layer
+## Filesystem commands
 
 `mmce/mmce_fs.c` implements the authoritative [wire specification](ps1-mmce-fs.md).
 It handles framing, bounded POLL, block sequencing, markers, 64-bit seek/size
@@ -91,11 +88,14 @@ On an interrupted write the current request's acceptance is unknown: the SDK
 returns zero for that request and does not imply zero side effects. High-level
 multi-request writes retain counts from earlier confirmed requests.
 
-The optional commands share the same framing code. READ_FILE, READ_AT and READ_SECTORS use
-one stream reader (`read_impl`); READ_AT additionally accepts a first block in
-the request selection. The disc calls (experimental) reuse the staged open/close helpers
-(OPEN_DISC_BLOB opens a view like OPEN_FILE), and GET_TOC, GET_SUBQ and
-GET_SUBQ_AT are single selections. An optional command the device lacks is detected at the
+Every command is described by an `mfs_request_t` (private `mfs_wire.h`): fixed
+parameters, then up to two paths, validated before any I/O. Three runners carry
+all commands: `mfs_run()` for staged commands with a result, handle or position
+frame; `mfs_query()` for single-selection commands with a fixed reply; and
+`mfs_read()` for the READ_FILE, READ_AT and READ_SECTORS streams. READ_AT
+additionally accepts a first block in the request selection. `mmce/mmce_disc.c`
+(experimental) uses the same runners: OPEN_DISC and OPEN_DISC_BLOB are staged
+like OPEN_FILE; GET_TOC, GET_SUBQ and GET_SUBQ_AT are single selections. An optional command the device lacks is detected at the
 reserved header byte (`FF`) and returned as `MMCE_FS_UNSUPPORTED` before any
 parameter is sent, so it never leaves a stage behind. The fast ACK request is a
 per-slot flag that only changes the reserved byte's value at reloads <= 0x20.
@@ -112,33 +112,22 @@ Malformed type, length or termination is REPLY, true truncation is RANGE.
 The footer is consumed before publishing an entry. Capabilities use an open-flag
 mask, not an operation bitmap, and are validated by the stateful layer.
 
-## Stateful filesystem and configuration
+## Stateful filesystem
 
-`mcfs_init_raw()` discovers/validates protocol 1.0 and request limits, with explicit
-current per-slot settings. It does not read configuration or automatically retry.
-`mcfs_init()` starts at 0x88/EACH, discovers capabilities, and reads at most 512
-bytes from `.mmceps1/config.ini`, using conservative settings. Missing, oversized
-or malformed configuration leaves defaults; I/O or failed cleanup prevents ready
-state. `mmce/config.c` is a bounded allocation-free parser.
+`mcfs_init()` validates protocol 1.0 and the request limits at the standard speed
+(0x88, ACK EACH). `mcfs_set_speed(fs, reload, read_ack, fallback)` sets the payload
+speed: commands and metadata stay at 0x88; reads switch to the reload (and the
+read ACK policy) after the command header, writes to the reload with ACK EACH.
+Reload is 2…0x88, rounded down to even. The library reads no configuration file;
+the speed source is the application's choice.
 
-```ini
-[sio]
-factor=1
-reload=0x14
-read_mode=pipeline
-```
-
-Required values are unique. Reload is 2…0x88, rounded down to even; modes are
-`ack_each`, `no_ack`, `pipeline`. Configuration never implicitly calibrates or
-rewrites disk. Metadata commands remain conservative between configured reads.
-
-Configured read recovery captures the starting position, runs a request, and on
-transport/framing failure checks ABORT, restores that position with native 64-bit
-SEEK, and sends a **new READ_FILE command**. It tries pipeline → NONE → EACH,
-then reload +2 and restarts that order, stopping at 0x88/EACH. Successful chunks
-are counted once; failed-attempt prefixes are overwritten, not accumulated.
-Successful downgraded settings remain in the context. EOF/device errors are not
-retried. Failed recovery halts. This cannot detect silent payload corruption;
+With fallback enabled (the default), a read request captures its starting
+position, and on a transport or framing failure checks ABORT, restores that
+position with a native 64-bit SEEK, and sends a **new READ_FILE command** one step
+slower: pipeline → EACH, then reload +2, stopping at 0x88/EACH. A failed attempt
+counts no bytes. The slower setting remains in the context. EOF and device
+errors are not retried. Failed recovery halts. With fallback off, a request is
+tried once and its failure reported as is (for calibration). This cannot detect silent payload corruption;
 applications can compare a CRC against known content.
 
 `mcfs_seek()` uses a single signed-64-bit wire request; `mcfs_tell()` returns u64.
@@ -174,17 +163,16 @@ implementation is used as the conformance reference.
 See the README for host/cross/install commands. `PS1_MMCE_BUILD_TESTS` enables
 standalone mocks; `PS1_MMCE_SANITIZERS` instruments libraries as well as tests.
 `PS1_MMCE_LTO` is opt-in. Use matching compiler/plugin tooling for LTO archives.
-The optional private loader target omits diagnostic timing collection only.
 
 Tests exercise packet scripts (including fast ACK, unsupported extensions,
 busy buses, READ_AT hits/misses/EOF and every disc command), 64-bit seeks and large directory sizes, short
-read/write results, exact-capacity names, invalid capabilities, configuration,
-position-preserving failover and real archive linkage. MCTest adds adversarial
+read/write results, exact-capacity names, invalid capabilities, speed settings,
+position-preserving fallback and real archive linkage. MCTest adds adversarial
 register-model/timer/pipeline tests, application benchmark recovery, EXE artifact
 checks, and FreePSXBoot integration. Firmware tests exercise its actual handlers
 with mocked storage. None replace real-console timing/SD fault tests.
 
-Useful hardware checks: same file/reload/count in all three read policies,
+Useful hardware checks: same file/reload/count in both read policies,
 both ports with additional controller/card loading, repeated sessions, interrupted
 selections, EOF, exFAT files >4 GiB, close sync failure and partial SD writes.
 Keep protocol golden traces alongside tests when introducing future extensions.

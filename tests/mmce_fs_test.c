@@ -1,4 +1,6 @@
-#include "card/mmce_fs.h"
+/* SPDX-License-Identifier: MIT */
+#include "mmce/mmce_disc.h"
+#include "mmce/mmce_fs.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -65,31 +67,19 @@ static int set_baud(void* context, uint16_t baud) {
     last_baud = baud;
     return 0;
 }
-static int receive_block(void* context, uint8_t* data, uint32_t length, mc_link_block_ack_t ack_policy) {
-    assert(ack_policy == MC_LINK_BLOCK_ACK_EACH || ack_policy == MC_LINK_BLOCK_ACK_NONE ||
-        ack_policy == MC_LINK_BLOCK_ACK_LAST);
+static int receive_block(void* context, uint8_t* data, uint32_t length, sio_block_ack_t ack_policy) {
+    assert(ack_policy == SIO_BLOCK_ACK_EACH || ack_policy == SIO_BLOCK_ACK_LAST);
     ++block_calls;
     block_bytes += length;
     for (uint32_t i = 0; i < length; ++i) {
-        int ack = ack_policy == MC_LINK_BLOCK_ACK_EACH ||
-                  (ack_policy == MC_LINK_BLOCK_ACK_LAST && i + 1U == length);
+        int ack = ack_policy == SIO_BLOCK_ACK_EACH || i + 1U == length;
         int error = xfer(context, 0, &data[i], ack);
         if (error)
             return error;
     }
     return 0;
 }
-static mc_link_t link = {0, select, xfer, deselect, wait_us, set_baud, 0, 0, 0, 0};
-static uint32_t read_tick_count;
-static unsigned boundary_marks;
-static uint32_t read_ticks32(void* context) {
-    (void)context;
-    return read_tick_count += 10U;
-}
-static void mark_boundary(void* context) {
-    (void)context;
-    ++boundary_marks;
-}
+static sio_bus_t link = {0, select, xfer, deselect, wait_us, set_baud, 0, 0, 0};
 
 static void reset_script(void) {
     memset(expected_tx, 0, sizeof(expected_tx));
@@ -106,7 +96,6 @@ static void reset_script(void) {
     fail_at = noack_at = (unsigned)-1;
     select_result = 0;
     allow_early_end = 0;
-    mmce_fs_read_stats_reset();
 }
 /* Closes the current transfer segment and starts a new one. */
 static void next_transfer(void) {
@@ -188,27 +177,20 @@ static void test_stream_sink(sio_block_ack_t policy) {
     add(0, 1, 1);
     add(0, 0, 1);
     add(0, 1, 1);
-    add(0, 0, policy != SIO_BLOCK_ACK_NONE);
+    add(0, 0, 1);
     add(0, 0, 1);
     term();
     next_transfer();
-    read_tick_count = 0;
-    link.ticks32 = read_ticks32;
     assert(mmce_fs_read_file_stream(&link, 1, 7, scratch, 257, check_stream_sink,
                                      &sink, &received, &result) == 0);
-    link.ticks32 = 0;
     assert(result == MMCE_FS_RESULT_OK && received == 257);
     assert(sink.calls == 2 && sink.offset == 257 && scratch[0] == 0);
-    assert(mmce_fs_read_repolls() == 0);
-    mmce_fs_read_timing_t timing;
-    mmce_fs_read_timing_get(&timing);
-    assert(timing.block_gap_samples == 1 && timing.block_gap_ticks == 20U);
     reset_script();
     assert(mmce_fs_read_file_stream(&link, 1, 7, scratch, MMCE_FS_MAX_READ_REQUEST + 1U,
                                      check_stream_sink, &sink, &received, &result) == MMCE_FS_ARGUMENT);
     assert(begins == 0);
     mmce_fs_set_read_ack(1, (sio_block_ack_t)99); /* Unsupported values are ignored. */
-    mmce_fs_set_read_ack(2, SIO_BLOCK_ACK_NONE);
+    mmce_fs_set_read_ack(2, SIO_BLOCK_ACK_LAST);
     assert(mmce_fs_get_read_ack(1) == policy);
     assert(mmce_fs_get_read_ack(2) == SIO_BLOCK_ACK_EACH);
     mmce_fs_set_read_ack(1, SIO_BLOCK_ACK_EACH);
@@ -373,23 +355,10 @@ static void test_protocol(void) {
         add(0x00, 0x00, 1); /* no further block is ready */
         term();
         next_transfer();
-        /* The command timestamp and first-block timestamp straddle wrap. */
-        read_tick_count = UINT32_MAX - 15U;
-        boundary_marks = 0;
-        link.ticks32 = read_ticks32;
-        link.mark_block_ack = mark_boundary;
         assert(mmce_fs_read_file(&link, 1, 7, readback, sizeof(readback), &count, &fs_result) == 0);
-        link.ticks32 = 0;
-        link.mark_block_ack = 0;
         assert(fs_result == 0 && count == sizeof(stream));
         assert(!memcmp(stream, readback, sizeof(stream)));
         assert(begins == 2 && ends == 2 && waits == 1 && waited_us == MMCE_FS_POLL_DELAY_US);
-        assert(mmce_fs_read_repolls() == 0);
-        mmce_fs_read_timing_t timing;
-        mmce_fs_read_timing_get(&timing);
-        assert(timing.command_samples == 1 && timing.command_to_data_ticks == 10U);
-        assert(timing.block_gap_samples == 1 && timing.block_gap_ticks == 10U);
-        assert(boundary_marks == 1);
         if (link.receive_block)
             assert(block_calls == 4 && block_bytes == sizeof(stream) + 8);
     }
@@ -423,7 +392,6 @@ static void test_protocol(void) {
         assert(fs_result == 0 && count == sizeof(stream));
         assert(!memcmp(stream, readback, sizeof(stream)));
         assert(begins == 3 && ends == 3 && waits == 2);
-        assert(mmce_fs_read_repolls() == 1);
     }
 
     /* Write three bytes: params transfer, a BUSY poll, a poll receiving the
@@ -567,7 +535,6 @@ static void test_stream_errors(void) {
     assert(mmce_fs_read_file(&link, 1, 7, data, 3, &count, &result) == 0);
     assert(count == 1 && result == MMCE_FS_RESULT_EOF && data[0] == 0x42);
     assert(begins == 3 && ends == 3);
-    assert(mmce_fs_read_repolls() == 0);
 
     /* EOF after a complete block requires a footer poll, not another data
        block, so it is not an inter-block repoll. */
@@ -587,7 +554,6 @@ static void test_stream_errors(void) {
     next_transfer();
     assert(mmce_fs_read_file(&link, 1, 7, data, sizeof(data), &count, &result) == 0);
     assert(count == 256 && result == MMCE_FS_RESULT_EOF);
-    assert(mmce_fs_read_repolls() == 0);
 
     /* Zero reads and immediate errors also work without an output result. */
     reset_script();
@@ -1181,7 +1147,6 @@ int main(void) {
     test_protocol();
     test_seek64();
     test_stream_sink(SIO_BLOCK_ACK_EACH);
-    test_stream_sink(SIO_BLOCK_ACK_NONE);
     test_stream_sink(SIO_BLOCK_ACK_LAST);
     test_stream_errors();
     test_capability_errors();
@@ -1197,7 +1162,6 @@ int main(void) {
     test_protocol();
     test_seek64();
     test_stream_sink(SIO_BLOCK_ACK_EACH);
-    test_stream_sink(SIO_BLOCK_ACK_NONE);
     test_stream_sink(SIO_BLOCK_ACK_LAST);
     test_stream_errors();
     test_capability_errors();
@@ -1213,4 +1177,3 @@ int main(void) {
          "fast ACK, unsupported/busy, READ_AT, disc images, subchannel Q, blob views");
     return 0;
 }
-/* SPDX-License-Identifier: MIT */

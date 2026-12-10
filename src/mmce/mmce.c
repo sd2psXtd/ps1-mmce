@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file mmce.c
  * @brief MMCE control, game-ID, card-name and bulk-card commands.

@@ -5,12 +5,13 @@
  * tests, never run: it needs a console and an MMCE device in slot 1).
  */
 #include "mmce/mmce.h"
+#include "mmce/mmce_disc.h" /* experimental, example 3 only */
 #include "sio/sio.h"
 #include "sio/transport.h"
 #include "util/time.h"
 
-/* 1. Files through the stateful layer: capability checks, optional
- *    .mmceps1/config.ini speed settings and automatic read recovery. */
+/* 1. Files through the stateful layer: capability checks, chunking and,
+ *    at a faster speed, automatic read recovery. */
 int example_read_file(uint8_t *buffer, uint32_t size, uint32_t *received) {
     const sio_bus_t *bus;
     mcfs_t fs;
@@ -22,6 +23,8 @@ int example_read_file(uint8_t *buffer, uint32_t size, uint32_t *received) {
     bus = sio_bus_default();
 
     error = mcfs_init(&fs, bus, 0); /* slot 0 = memory card port 1 */
+    if (!error) /* optional: validate the speed on your device first */
+        error = mcfs_set_speed(&fs, 0x12, SIO_BLOCK_ACK_LAST, 1);
     if (!error)
         error = mcfs_open(&fs, "GAMES/DATA.BIN", MMCE_FS_OPEN_READ, &file);
     if (!error) {
@@ -69,8 +72,9 @@ int example_disc(uint8_t *sector /* 2048 bytes */) {
     return error ? error : result;
 }
 
-/* 4. Faster transfers: payload rate and ACK policy per slot. Validate the
- *    rate against your device first (util/calibration.h helps). */
+/* 4. Faster transfers with the per-command API: payload rate and ACK policy
+ *    per slot (mcfs_set_speed() does this for the stateful layer). Validate
+ *    the rate against your device first (util/calibration.h helps). */
 void example_fast_mode(void) {
     mmce_fs_set_baud(0, 0x12);                  /* ~1.9 Mbit/s payload rate */
     mmce_fs_set_read_ack(0, SIO_BLOCK_ACK_LAST); /* pipelined payload reads */

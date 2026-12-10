@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /**
  * @file time.c
  * @brief Timer-2 sampling and bounded delay implementation.

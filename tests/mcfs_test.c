@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "fs/mcfs.h"
+#include "mmce/mcfs.h"
 
 /* A stateful fake device implementing the staged MMCE FS protocol on the
    wire: it decodes every transfer (params, polls, streams) and answers
@@ -444,7 +444,7 @@ static int fake_xfer(void *context, uint8_t tx, uint8_t *rx, int ack) {
 static void fake_deselect(void *context) { (void)context; }
 static void fake_wait_us(void *context, uint32_t us) { (void)context; (void)us; }
 
-static const mc_link_t fake = { 0, fake_select, fake_xfer, fake_deselect, fake_wait_us, 0, 0, 0, 0, 0 };
+static const sio_bus_t fake = { 0, fake_select, fake_xfer, fake_deselect, fake_wait_us, 0, 0, 0, 0 };
 
 int main(void) {
     static mcfs_t fs;
@@ -538,7 +538,7 @@ int main(void) {
     caps_frame[5] = 1;
     caps_frame[6] = 1;
     dev_reset();
-    assert(mcfs_init_raw(&fs, &fake, 1) == MMCE_FS_RESULT_UNSUPPORTED && !fs.ready);
+    assert(mcfs_init(&fs, &fake, 1) == MMCE_FS_RESULT_UNSUPPORTED && !fs.ready);
     caps_frame[5] = 1;
     caps_frame[6] = 0;
     caps_frame[11] = caps_frame[12] = 0;
