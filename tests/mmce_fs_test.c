@@ -280,6 +280,24 @@ static void test_protocol(void) {
         assert(begins == 2 && ends == 2 && waits == 1 && waited_us == MMCE_FS_POLL_DELAY_US);
     }
 
+    /* An entry only arrives through POLL: an immediate EOF ends the listing,
+       an immediate OK (no entry) is malformed and leaves the entry alone. */
+    for (unsigned ok = 0; ok < 2; ++ok) {
+        reset_script();
+        head(0x0b);
+        add(0x03, 0x00, 1);
+        add(0x00, ok ? MMCE_FS_RESULT_OK : MMCE_FS_RESULT_EOF, 1);
+        term();
+        next_transfer();
+        mmce_fs_dir_entry_t entry;
+        char name[8] = "X";
+        entry.size = UINT64_MAX;
+        assert(mmce_fs_read_dir(&link, 1, 3, &entry, name, sizeof(name), &fs_result) ==
+               (ok ? MMCE_FS_REPLY : MMCE_FS_OK));
+        assert(fs_result == (ok ? MMCE_FS_RESULT_OK : MMCE_FS_RESULT_EOF));
+        assert(entry.size == UINT64_MAX && !name[0] && begins == 1 && ends == 1);
+    }
+
     /* Read three bytes: params transfer, a poll answered BUSY, then a poll
        carrying block 0 (3 bytes) followed by availability zero. */
     {

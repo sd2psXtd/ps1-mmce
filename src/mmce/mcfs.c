@@ -327,6 +327,8 @@ int mcfs_readdir(mcfs_t *fs, mcfs_dir_t *dir) {
         return MCFS_NOT_READY;
     if (!dir)
         return MMCE_FS_ARGUMENT;
+    entry.type = MMCE_FS_TYPE_FILE;
+    entry.size = 0;
     error = combine(mmce_fs_read_dir(fs->bus, fs->slot, dir->handle, &entry, dir->name,
                                      MCFS_NAME_MAX, &result),
                     result);

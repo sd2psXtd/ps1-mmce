@@ -983,9 +983,12 @@ int mmce_fs_read_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle,
             return fail(&t, error);
         if (status == STATUS_BUSY)
             break;
-        /* An immediate bare result; INTERNAL: busy fetching, retry. */
+        /* An immediate bare result; INTERNAL: busy fetching, retry. OK
+           without an entry is malformed. */
         *result = status;
         error = finish(&t);
+        if (!error && status == MMCE_FS_RESULT_OK)
+            error = MMCE_FS_REPLY;
         if (error || status != MMCE_FS_RESULT_INTERNAL)
             return error;
         pause(bus, MMCE_FS_POLL_DELAY_US);
