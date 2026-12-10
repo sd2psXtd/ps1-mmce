@@ -128,6 +128,19 @@ int main(void) {
         assert(mmce_game_id_from_cnf("BOOT =\n", id, sizeof id) == MMCE_ARGUMENT);
         assert(mmce_game_id_from_cnf("BOOT=cdrom:\\SLUS_000.03;1", id, 8) == MMCE_ARGUMENT && !id[0]);
     }
-    puts("MMCE control tests passed: ping, switches, reset shapes, game ID frame, card name, SYSTEM.CNF");
+    /* 0x42 stream of the last sector: the device does not ACK the final
+     * byte of the card, so the last byte is clocked without waiting. */
+    {
+        uint8_t data[128];
+        script();
+        add(0x81, 0xff, 1); add(0x42, 0x08, 1); add(0, 0x5a, 1); add(0, 0x5d, 1);
+        add(0x03, 0x00, 1); add(0xff, 0x03, 1); add(0, 0x5c, 1); add(0, 0x5d, 1);
+        add(0, 0x03, 1); add(0, 0xff, 1);
+        for (unsigned i = 0; i < sizeof data; ++i) add(0, (uint8_t)(i ^ 0x5a), i + 1 < sizeof data);
+        assert(mmce_read_card(&bus, 0, 1023, data, sizeof data, 0x88, NULL) == MMCE_OK);
+        assert(data[0] == 0x5a && data[127] == (127 ^ 0x5a));
+        done();
+    }
+    puts("MMCE control tests passed: ping, switches, reset shapes, game ID frame, card name, SYSTEM.CNF, 0x42 stream");
     return 0;
 }

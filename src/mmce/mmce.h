@@ -95,7 +95,8 @@ int mmce_get_card_name(const sio_bus_t *bus, unsigned slot, char out[64]);
  * @param[out] payload_ticks Optional CPU/8 ticks including ACKs, zero initially,
  * partial on failure; zero if the bus lacks ticks.
  * @return MMCE_OK or a negative control error.
- * @note Every stream byte is ACKed; deselection ends the stream. This command
+ * @note Every stream byte but the last is ACKed (the device does not ACK
+ * the final byte of the card); deselection ends the stream. This command
  * has no payload checksum or terminal byte.
  */
 int mmce_read_card(const sio_bus_t *bus, unsigned slot, unsigned sector,

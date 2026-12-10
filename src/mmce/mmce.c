@@ -190,7 +190,7 @@ int mmce_read_card(const sio_bus_t *bus, unsigned slot, unsigned sector,
             packet.error = MMCE_TX;
         for (i = 0; i < size && !packet.error; ++i) {
             started = timed ? bus->ticks(bus->ctx) : 0;
-            data[i] = sio_transaction_byte(&packet, 0, true);
+            data[i] = sio_transaction_byte(&packet, 0, i + 1 < size);
             if (timed)
                 elapsed += (uint16_t)(bus->ticks(bus->ctx) - started);
         }
