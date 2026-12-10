@@ -320,14 +320,13 @@ is no file-mode fallback.
 
 ## 6. Open questions for review
 
-1. **Name.** `.mmcd` and `MMCEDISC` are placeholders.
-2. **2048-byte images.** Keep them, or always store 2352-byte sectors?
+1. **2048-byte images.** Keep them, or always store 2352-byte sectors?
    ISO-only sources would then need synthesized sector headers.
-3. **Pack inside the image.** Every first launch then writes into the large
+2. **Pack inside the image.** Every first launch then writes into the large
    image file. Append + A/B directory keeps the sector data safe, and
    `compact` reclaims space later. The alternative is a second small file,
    at the cost of one handle.
-4. **Audio conversion while packing.** Two possible features, both left
+3. **Audio conversion while packing.** Two possible features, both left
    out of version 1:
    * *Dropping audio sectors* to save space (often 50–80 % of a disc). This
      breaks the fixed-offset rule, so it needs a per-track data offset and
@@ -335,9 +334,9 @@ is no file-mode fallback.
    * *Converting audio to SPU ADPCM* for a future console-side playback
      path, stored as a blob (`XAUD`, one per track). It is additive, but
      only useful once something plays it.
-5. **View ids.** `11`…`14` keep views apart from file handles, so a device
+4. **View ids.** `11`…`14` keep views apart from file handles, so a device
    with more file handles can still tell them apart. Should the range be
    advertised in GET_CAPABILITIES instead of fixed?
-6. **Writer concurrency.** One writing view per disc keeps the end of the
+5. **Writer concurrency.** One writing view per disc keeps the end of the
    file and the directory entry's size consistent. Is that enough for
    other clients?

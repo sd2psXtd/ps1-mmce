@@ -269,6 +269,7 @@ uses a handle frame: result, invalid handle `FF`, terminal `FF`.
 
 Unknown bits are invalid. APPEND/CREATE/TRUNCATE require writable access.
 EXCLUSIVE requires CREATE. Access failures do not publish a usable handle.
+CREATE in a directory that does not exist reports NOT_FOUND.
 
 ## 02 — CLOSE_FILE
 
@@ -389,7 +390,8 @@ Each body is exactly one Path field followed by BUSY or a result-only rejection.
 After BUSY, POLL returns a result-only frame.
 
 * REMOVE_FILE rejects directories and protected open objects.
-* CREATE_DIR creates the named directory; existing objects report EXISTS.
+* CREATE_DIR creates the named directory; existing objects report EXISTS, a
+  missing parent directory NOT_FOUND.
 * REMOVE_DIR requires an empty directory; otherwise NOT_EMPTY. It does not recurse.
 * Paths are nonempty. No operation reports success before its worker result.
 
@@ -405,6 +407,7 @@ After BUSY, POLL returns a result-only frame.
 POLL returns a result-only frame. Both paths are nonempty. Renaming protected
 open objects is rejected. Existing destination handling follows the documented
 device policy (current firmware returns EXISTS); no recursive copy is implied.
+A destination whose parent directory does not exist reports NOT_FOUND.
 
 ## 0A — OPEN_DIR
 

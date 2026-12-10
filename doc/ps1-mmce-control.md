@@ -73,6 +73,7 @@ handles; allow the device time to load the new card before the next request.
 | 3 | `00` | Length N (`strlen + 1`) |
 | 4 … 3+N | `00` | Name bytes, NUL last |
 
-The specification marks this command as not yet implemented in devices.
+sd2psXtd answers with the base name of the active card image, e.g.
+`Card1-1`, `SLUS-00003-1` or `BootCard-1` (folder and channel).
 `mmce_get_card_name()` keeps at most 63
 characters and replaces non-printable bytes with `?`.
