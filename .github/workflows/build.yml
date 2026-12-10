@@ -1,0 +1,16 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in Docker
+        run: |
+          docker build -t ps1-mmce-builder .
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" ps1-mmce-builder

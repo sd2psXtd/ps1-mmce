@@ -3,7 +3,7 @@
 Status: **experimental** (1.0 ships it, but the format may still change
 incompatibly; version 1 images are what this document describes). Implemented in:
 
-* the host tool `tools/mmce_disc.py` (pack, unpack, verify, info, put, get)
+* the host tool `tools/mmce_disc.py` (pack, unpack, verify, info, put, get, compact)
   with the test `tests/mmce_disc_test.py`;
 * the client calls `mmce_fs_open_disc` and `mmce_fs_open_disc_blob` in
   `mmce/mmce_fs.h`;
@@ -164,8 +164,7 @@ with the higher generation. If neither matches, the image is INVALID.
 
 If power fails before step 4 completes, the old copy is still valid: the
 image reads as before, apart from unused bytes at its end. A replaced
-blob's space is reclaimed only by the host tool (`compact`, not yet
-implemented).
+blob's space is reclaimed only by the host tool (`compact`, §4).
 
 ### 2.6 Tags
 
@@ -297,6 +296,13 @@ is no file-mode fallback.
     against `SRCF`.
   * `verify` checks the header, both directory copies, every blob CRC and
     the source SHA-1s.
+  * `compact` rewrites the image with only the live blobs, packed in order
+    after the sector data, and drops the space of replaced ones. Header,
+    tables and sector data are copied unchanged; the directory gets the next
+    generation. It verifies the image first (a damaged blob stops it), writes
+    a temporary file beside the target and replaces the image only after the
+    copy verifies, so it needs room for one more copy of the image. `-o OUT`
+    leaves the original alone.
   * `put` and `get` add or extract one blob, for example
     `put GAME.mmcd XAPP data.bin`.
 * **Console clients.** Open the image with OPEN_DISC, read sectors with

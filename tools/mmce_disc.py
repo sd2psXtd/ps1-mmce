@@ -7,6 +7,7 @@
   mmce_disc.py info GAME.mmcd
   mmce_disc.py put GAME.mmcd TAG FILE         add or replace a blob (append + A/B directory)
   mmce_disc.py get GAME.mmcd TAG FILE
+  mmce_disc.py compact GAME.mmcd [-o OUT]       drop the space of replaced blobs
 
 The CUE subset and the LBA mapping (LBA 0 is MSF 00:02:00, see
 doc/ps1-mmce-disc.md): PREGAP sectors are inserted right before their
@@ -471,6 +472,59 @@ def verify(image):
         return h, gen, blobs
 
 
+def compact(image, out=None):
+    """Rewrite IMAGE (or write OUT) with only the live blobs, packed after the
+    sector data. Replacing a blob appends the new copy and leaves the old one
+    in place (section 2.5), so an image that a client rewrites keeps growing;
+    this reclaims that space. The whole image is verified first and the result
+    is verified before it replaces anything (it is written to a temporary file
+    beside the target, so that needs room for one more copy). Returns the
+    number of bytes reclaimed."""
+    image = pathlib.Path(image)
+    target = pathlib.Path(out) if out else image
+    h, gen, blobs = verify(image)
+    data_end = h['data_offset'] + h['sector_count'] * h['sector_size']
+    entries, off = [], (data_end + ALIGN - 1) // ALIGN * ALIGN
+    placed = {}
+    for tag, old, n, c in sorted(blobs, key=lambda b: b[1]):
+        placed[tag] = off
+        off = (off + n + ALIGN - 1) // ALIGN * ALIGN
+    entries = [(tag, placed[tag], n, c) for tag, _, n, c in blobs]
+    new_size = max([o + n for _, o, n, _ in entries], default=data_end)
+    old_size = image.stat().st_size
+    if out is None and new_size >= old_size:
+        return 0
+    tmp = target.with_name(target.name + '.compact-tmp')
+    try:
+        with open(image, 'rb') as src, open(tmp, 'wb') as dst:
+            dst.write(src.read(DIR_A))                       # header and tables, unchanged
+            dst.write(directory_bytes(gen + 1, entries).ljust(0x1000, b'\0'))
+            dst.write(b'\0' * 0x1000)                         # copy B: invalid until the next write
+            src.seek(DIR_B + 0x1000)
+            left = data_end - (DIR_B + 0x1000)
+            while left:
+                chunk = src.read(min(left, 1 << 20))
+                if not chunk:
+                    raise DiscError('image shorter than its sector data')
+                dst.write(chunk)
+                left -= len(chunk)
+            for tag, o, n, _ in sorted(entries, key=lambda e: e[1]):
+                dst.write(b'\0' * (o - dst.tell()))
+                dst.write(get_blob(src, tag))
+            dst.flush()
+            os.fsync(dst.fileno())
+        _, _, check = verify(tmp)
+        with open(image, 'rb') as a, open(tmp, 'rb') as b:
+            if sorted(t for t, *_ in check) != sorted(t for t, *_ in blobs) or \
+                    any(get_blob(a, t) != get_blob(b, t) for t, *_ in blobs):
+                raise DiscError('compacted blobs differ from the original')
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return old_size - new_size
+
+
 def info(image):
     h, gen, blobs = verify(image)
     print('sectors %d x %d, lead-out LBA %d, %d subchannel Q entries' % (
@@ -496,6 +550,7 @@ def main(argv=None):
     p = sub.add_parser('info'); p.add_argument('image')
     p = sub.add_parser('put'); p.add_argument('image'); p.add_argument('tag'); p.add_argument('file')
     p = sub.add_parser('get'); p.add_argument('image'); p.add_argument('tag'); p.add_argument('file')
+    p = sub.add_parser('compact'); p.add_argument('image'); p.add_argument('-o', '--out')
     a = ap.parse_args(argv)
     try:
         if a.cmd == 'pack':
@@ -513,6 +568,8 @@ def main(argv=None):
             with open(a.image, 'r+b') as f:
                 read_header(f)
                 put_blob(f, a.tag, pathlib.Path(a.file).read_bytes())
+        elif a.cmd == 'compact':
+            print('reclaimed %d bytes' % compact(a.image, a.out))
         elif a.cmd == 'get':
             with open(a.image, 'rb') as f:
                 b = get_blob(f, a.tag)

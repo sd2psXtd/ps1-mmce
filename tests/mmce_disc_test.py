@@ -98,6 +98,40 @@ def main():
         gen3, _, _ = md.read_directory(f)
         assert gen3 == gen2 - 1 and md.get_blob(f, 'XAPP') == b'pack v1'
     md.verify(img)
+    # compact: the replaced blob's space goes, every live blob stays
+    with open(img, 'r+b') as f:
+        md.put_blob(f, 'XAPP', b'pack v3' * 3000)       # 21 KB, replaces v1
+    before = img.stat().st_size
+    with open(img, 'rb') as f:
+        live = {t: md.get_blob(f, t) for t, *_ in md.read_directory(f)[2]}
+    copy = root / 'copy.mmcd'
+    assert md.compact(img, copy) == before - copy.stat().st_size > 0
+    assert img.stat().st_size == before                   # -o leaves the source alone
+    reclaimed = md.compact(img)
+    assert reclaimed > 0 and img.stat().st_size == before - reclaimed
+    assert img.read_bytes() == copy.read_bytes()
+    assert md.compact(img) == 0                           # nothing left to reclaim
+    _, gen4, blobs4 = md.verify(img)
+    assert gen4 > gen3
+    with open(img, 'rb') as f:
+        assert {t: md.get_blob(f, t) for t, *_ in blobs4} == live
+    data_end = h['data_offset'] + h['sector_count'] * h['sector_size']
+    assert min(o for _, o, _, _ in blobs4) == (data_end + 4095) // 4096 * 4096
+    assert not list(root.glob('*.compact-tmp'))
+    # a damaged blob is refused, the image is not touched
+    with open(img, 'r+b') as f:
+        _, _, bl = md.read_directory(f)
+        f.seek(next(o for t, o, _, _ in bl if t == b'XAPP') + 5)
+        f.write(b'!')
+    damaged = img.read_bytes()
+    try:
+        md.compact(img, root / 'bad-copy.mmcd')
+        raise AssertionError('damaged blob compacted')
+    except md.DiscError:
+        pass
+    assert img.read_bytes() == damaged and not (root / 'bad-copy.mmcd').exists()
+    with open(img, 'r+b') as f:
+        md.put_blob(f, 'XAPP', b'pack v3' * 3000)
     # exact unpack
     out = root / 'out'
     md.unpack(img, out)

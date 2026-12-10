@@ -3,6 +3,13 @@
 All notable changes to ps1-mmce. Versions follow [Semantic Versioning](https://semver.org/):
 the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
+## Unreleased
+
+- `tools/mmce_disc.py compact`: rewrites an `.mmcd` image without the space
+  of replaced blobs (verified before it replaces the image).
+- `tests/mmce_disc_test.py` runs with ctest.
+- Dockerfile and GitHub Actions CI.
+
 ## 1.0.0 (2026-12-10)
 
 First stable release.

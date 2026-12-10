@@ -181,7 +181,8 @@ Startup code and linker scripts remain yours.
 
 ## Building and testing
 
-Host tests (scripted device models, ASan/UBSan):
+Host tests (scripted device models, ASan/UBSan; with Python 3 also the
+`.mmcd` tool test):
 
 ```sh
 cmake -S . -B build/host -DPS1_MMCE_BUILD_TESTS=ON -DPS1_MMCE_SANITIZERS=ON
@@ -200,7 +201,15 @@ The tests cover framing, polling, block sequencing, short reads and writes,
 64-bit seeks, directory edge cases, configuration, read failover, every
 extension command, unsupported-feature probing and busy transports. The README
 examples are compiled with the tests. `examples/consumer` checks an installed
-package. Real-hardware timing is verified separately on consoles with sd2psXtd
+package.
+
+With Docker (host tests, MIPS-I archives and the installed-package check, as
+CI runs them on every push):
+
+```sh
+docker build -t ps1-mmce-builder .
+docker run --rm -v "$PWD:/work" ps1-mmce-builder
+``` Real-hardware timing is verified separately on consoles with sd2psXtd
 devices.
 
 ## Versioning
