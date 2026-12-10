@@ -3,16 +3,6 @@
 All notable changes to ps1-mmce. Versions follow [Semantic Versioning](https://semver.org/):
 the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
-## Unreleased
-
-- MMCE FS: optional CLOSE_ALL (`0F`) and `mmce_fs_close_all()` release every
-  handle of the device, e.g. those a crashed program left open. Card switches
-  no longer discard uncommitted replace blobs; CLOSE_ALL does.
-- `tools/mmce_disc.py compact`: rewrites an `.mmcd` image without the space
-  of replaced blobs (verified before it replaces the image).
-- `tests/mmce_disc_test.py` runs with ctest.
-- Dockerfile and GitHub Actions CI.
-
 ## 1.0.0 (2026-12-10)
 
 First stable release.
@@ -35,7 +25,9 @@ First stable release.
   - the `0x42` card stream read;
   - **MMCE FS 1.0** (`mmce/mmce_fs.h`, command `0x28`, magic `MFS1`): files and
     directories on the device's SD card with staged commands, 64-bit seek,
-    READ_AT, fast ACK, per-slot payload rate and ACK policy, ABORT;
+    READ_AT, fast ACK, per-slot payload rate and ACK policy, ABORT, and
+    CLOSE_ALL (`mmce_fs_close_all()`) to release handles an earlier program
+    left open;
   - the stateful layer `mcfs` (`mmce/mcfs.h`): chunking, path checks, stat,
     and read failover to slower settings that keeps the file position.
 - **Disc images (experimental)** (`mmce/mmce_disc.h`): mount a single-file
@@ -52,13 +44,23 @@ First stable release.
   (OPEN_FILE with CREATE, CREATE_DIR, RENAME destination).
 - GET_CARD_NAME (`0x26`): sd2psXtd answers with the active card image's base
   name.
+- Open handles may survive card switches and console resets; the optional
+  CLOSE_ALL (`0F`) releases them all. CLOSE_DISC, CLOSE_ALL or a power loss
+  discards an uncommitted replace blob.
 
 ### Build
 
 - Freestanding C11, no BIOS, allocator or third-party SDK. CMake package
   `ps1-mmce` (`find_package(ps1-mmce)`, targets `PSX::Util`, `PSX::SIO`,
   `PSX::Card`, `PSX::MMCE`), PS1 toolchain file, optional LTO, host tests
-  with sanitizers.
+  with sanitizers (including `tests/mmce_disc_test.py` for the image tool),
+  Dockerfile and GitHub Actions CI.
+
+### Tools
+
+- `tools/mmce_disc.py`: packs CUE/BIN sets into `.mmcd` images; `compact`
+  rewrites an image without the space of replaced blobs (verified before it
+  replaces the image).
 
 ### Behaviour worth knowing when upgrading from pre-release snapshots
 
