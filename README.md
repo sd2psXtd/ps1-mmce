@@ -135,7 +135,7 @@ without it ignores the request.
 | Control and game ID | `0x20`–`0x27` | `mmce_control_command`, `mmce_set_game_id`, `mmce_get_card_name` |
 | MMCE FS 1.0 core | `0x00`–`0x0E` | `mmce_fs_*`, `mcfs_*` |
 | READ_AT (optional) | `0x14` | `mmce_fs_read_at` |
-| Disc images (**experimental**, optional) | `0x10`–`0x13`, `0x15`–`0x17` | `mmce_fs_open_disc`, `_get_toc`, `_read_sectors`, `_close_disc`, `_get_subq`, `_get_subq_at`, `_open_disc_blob` |
+| Disc images (**experimental**, optional) | `0x10`–`0x13`, `0x15`–`0x17`, `0x19`, `0x1B` | `mmce_fs_open_disc`, `_get_toc`, `_read_sectors`, `_close_disc`, `_get_subq`, `_get_subq_at`, `_open_disc_blob`, `_set_disc_overlay`, `_change_disc` |
 | Fast ACK | reserved header byte `0xA5` | `mmce_fs_set_fast_ack` |
 
 ## Integrating the library

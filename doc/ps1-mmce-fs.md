@@ -42,9 +42,11 @@ CPU interrupt-latch ownership is independent of the SIO ACK latch.
 During read payloads only, accelerated hosts may omit individual ACK waits or
 use a bounded two-byte pipeline. These are host transport policies, not different
 wire formats or advertised capabilities. They must consume exactly one reply
-per transmitted byte, stop at block boundaries, allow the final ACK to settle,
-and observe ACK high before the next field. They provide no additional integrity
-guarantee. Headers, block metadata, availability, and footers use normal byte
+per transmitted byte, stop at block boundaries, wait for the ACK of the block's
+last byte, and observe ACK high before the next field. A fixed pause is not
+enough there: the device ACKs that byte when it knows the availability field,
+which can take a millisecond while its storage is slow; a field clocked earlier
+reads `FF`. They provide no additional integrity guarantee. Headers, block metadata, availability, and footers use normal byte
 exchanges. A host must validate such acceleration for its device and wiring.
 
 #### Fast ACK request (optional)
@@ -119,7 +121,7 @@ reply. Deselect after observing that terminal response.
 | `13` | CLOSE_DISC | Disc handle | Result — [disc extension](ps1-mmce-disc.md) |
 | `14` | READ_AT | Handle, offset, block count, final length | Read stream — extension, see below |
 
-`10`–`13` and `15`–`17` are the **experimental** disc commands; `0F` and `14` are
+`10`–`13`, `15`–`17`, `19` and `1B` are the **experimental** disc commands; `0F` and `14` are
 the optional CLOSE_ALL and READ_AT. All of them are part of protocol 1.0 but optional,
 and the disc commands are not covered by the 1.0 compatibility promise. A client
 discovers an optional command by using it: a device without it answers terminal `FF` at wire

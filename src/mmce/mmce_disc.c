@@ -146,3 +146,27 @@ int mmce_fs_open_disc_blob(const sio_bus_t *bus, unsigned slot, uint8_t disc,
     mfs_put8(&request, access);
     return mfs_run(bus, slot, &request, MFS_FRAME_HANDLE, MFS_FRAME_HANDLE, result, handle, 0);
 }
+
+int mmce_fs_set_disc_overlay(const sio_bus_t *bus, unsigned slot, uint8_t disc,
+                             const char tag[4], uint32_t guard, uint8_t *result) {
+    mfs_request_t request;
+
+    if (!tag)
+        return MMCE_FS_ARGUMENT;
+    mfs_request(&request, MFS_SET_DISC_OVERLAY);
+    mfs_put8(&request, disc);
+    for (unsigned i = 0; i < 4; ++i)
+        mfs_put8(&request, (uint8_t)tag[i]);
+    mfs_put32(&request, guard);
+    return mfs_run(bus, slot, &request, MFS_FRAME_RESULT, MFS_FRAME_RESULT, result, 0, 0);
+}
+
+int mmce_fs_change_disc(const sio_bus_t *bus, unsigned slot, uint8_t disc,
+                        uint8_t number, uint8_t *result) {
+    mfs_request_t request;
+
+    mfs_request(&request, MFS_CHANGE_DISC);
+    mfs_put8(&request, disc);
+    mfs_put8(&request, number);
+    return mfs_run(bus, slot, &request, MFS_FRAME_RESULT, MFS_FRAME_RESULT, result, 0, 0);
+}

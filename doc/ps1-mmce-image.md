@@ -175,7 +175,46 @@ blob's space is reclaimed only by the host tool (`compact`, §4).
 | `CUE ` | host tool | the original CUE text, for exact extraction |
 | `SRCF` | host tool | source files in CUE order, for exact extraction and checks against Redump. Per file: name length u16, name (UTF-8), size u64, SHA-1[20] |
 | `SBI ` / `LSD ` | host tool | the original subchannel file, for exact extraction |
+| `PEXE` | host tool | every PS-X EXE program on the disc: count u32, then LBA u32 and bytes u32 (header included) of each, ascending by LBA |
+| `UEXE` | host tool | what is inside those of them that unpack themselves, only if there are any: count u32, then for each LBA u32, offset in this blob u32, bytes u32, CRC-32 of these bytes u32; at the offsets (multiples of 2048) a complete PS-X EXE each |
+| `REXE` | host tool | programs on the disc without a PS-X EXE header, only if there are any: count u32, then for each LBA u32, bytes u32, load address u32, entry u32 (0: not known); 2048 bytes, ascending by LBA |
 | `SECT` | — | **virtual**, never stored: the sector data as a blob (§3.2) |
+
+`PEXE` lists programs that start at a sector of a data track, whether a
+directory names them or not: some games keep programs inside an archive file.
+Bytes is 0 if the header states addresses no program can have. At most
+255 programs are listed; a count of 255 means the list may not be complete.
+Images made before this tag do not have it; `mmce_disc.py programs` adds it.
+A boot program that starts itself again by its name (`LoadExec`: Wizardry,
+Jade Cocoon) is in the list twice: a client then prepares it as a program that
+others start, too.
+
+`UEXE` is for clients that change programs before they run. Some games come as
+a short program that unpacks the real one into memory and jumps to it (Gran
+Turismo, Lunar); nothing on the disc shows what to change. The host tool runs
+the short program on a model of the CPU (`tools/psx_unpack.py`) and keeps the
+real one, with the memory it occupies and its entry in the header. The disc
+itself stays as it is, and `LBA` is that of the packed program in `PEXE`.
+
+On some discs the boot program is only a loader: it reads the real program from
+an archive file, unpacks it perhaps, and jumps to it (Rollcage, NBA Live 96, ATV
+Quad Power Racing). If the disc has no other PS-X EXE and the boot program has
+at most 200 KiB, the host tool runs it with the sectors of the image on a model
+of the console (`tools/psx_boot.py`: CPU, interrupts, BIOS calls, CD drive, DMA)
+until a program with a CD library of its own has been entered. A program that is
+in memory as it is on the disc goes to `REXE`, any other to `UEXE` with the `LBA`
+of the boot program: what the client then starts in its place is the real
+program, with everything the loader had put into memory. If the loader goes
+on with another packed program, or none of a game's size (224 KiB) is entered,
+nothing is listed: a client could change only a part of the game.
+
+`REXE` lists programs that a client can change as they are read from the disc. It
+has those that the model found and those plain files that are programs by their
+contents (Diablo, Madden NFL 2005; `tools/psx_raw.py`): they hold the addresses
+of the CD controller's registers, and only one load address makes the targets of
+their calls the starts of their functions. The entry is the address at which the
+program is entered. It is 0 for a file in which it was not found, a part of a
+program for example. At most 127 are listed.
 
 Tags are four ASCII characters, padded with spaces. The tags above are defined
 by this document. Clients store their own data under any other tag; tags
@@ -282,8 +321,9 @@ is no file-mode fallback.
 
 * **Host tool.** `tools/mmce_disc.py pack GAME.cue -o GAME.mmcd` reads the
   CUE, its BIN files and a `.sbi`/`.lsd` beside it, and writes the image
-  with the `GMID`, `NAME`, `CUE `, `SRCF` (and `SBI `/`LSD `) blobs. It
-  runs at host disk speed (a 9-track disc: pack 2.6 s, unpack 6 s).
+  with the `GMID`, `NAME`, `CUE `, `SRCF`, `PEXE` (and `UEXE`, `REXE`, `SBI `/`LSD `) blobs. It
+  runs at host disk speed (a 9-track disc: pack 2.6 s, unpack 6 s); a program
+  that has to be run on the model takes up to a minute more.
   * Supported CUE subset: `FILE "<name>" BINARY` (relative to the CUE's
     directory, one or more), `TRACK nn MODE1/2048`, `MODE1/2352`,
     `MODE2/2352` or `AUDIO`, `INDEX 00`, `INDEX 01` (other indices
@@ -305,6 +345,9 @@ is no file-mode fallback.
     leaves the original alone.
   * `put` and `get` add or extract one blob, for example
     `put GAME.mmcd XAPP data.bin`.
+  * `programs` finds the programs on the disc again and stores the list
+    (`PEXE`), the unpacked ones (`UEXE`) and those without a header (`REXE`)
+    if they changed, for images made by an older version of the tool.
 * **Console clients.** Open the image with OPEN_DISC, read sectors with
   READ_SECTORS or the `SECT` view, and keep client data in blobs through
   replace or update views (§3.2).
@@ -319,8 +362,8 @@ is no file-mode fallback.
 * **Compression.** CHD is the compressed single-file format. Decompressing
   zlib, LZMA or FLAC hunks while streaming is a much larger firmware task;
   neither the RP2040 nor the RP2350 has a hardware inflater.
-* **Multi-disc sets.** One image per disc; a playlist is a separate
-  question.
+* **Multi-disc sets.** One image per disc. A playlist (`.m3u`) names the
+  images of a set, see [ps1-mmce-disc.md](ps1-mmce-disc.md).
 * **CD-DA playback.** Audio tracks are stored as raw sectors and are
   readable as RAW. Nothing on the MMCE path plays them.
 

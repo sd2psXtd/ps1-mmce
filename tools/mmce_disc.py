@@ -8,6 +8,7 @@
   mmce_disc.py put GAME.mmcd TAG FILE         add or replace a blob (append + A/B directory)
   mmce_disc.py get GAME.mmcd TAG FILE
   mmce_disc.py compact GAME.mmcd [-o OUT]       drop the space of replaced blobs
+  mmce_disc.py programs GAME.mmcd             find the programs on the disc again (blobs PEXE, UEXE, REXE; pack does it too)
 
 The CUE subset and the LBA mapping (LBA 0 is MSF 00:02:00, see
 doc/ps1-mmce-disc.md): PREGAP sectors are inserted right before their
@@ -22,11 +23,26 @@ import struct
 import sys
 import zlib
 
+try:
+    import psx_boot
+    import psx_raw
+    import psx_unpack
+except ImportError:  # python3 -I does not look beside this file
+    import importlib.util
+
+    def _beside(name):
+        spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(name + '.py'))
+        module = sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    psx_unpack, psx_raw, psx_boot = _beside('psx_unpack'), _beside('psx_raw'), _beside('psx_boot')
+
 MAGIC = b'MMCEDISC'
 VERSION = 1
 DATA_OFFSET = 0x4000
 TRACKS_AT, SUBQ_AT, DIR_A, DIR_B = 0x200, 0xa00, 0x2000, 0x3000
-MAX_TRACKS, MAX_SUBQ, MAX_BLOBS = 99, 256, 255
+MAX_TRACKS, MAX_SUBQ, MAX_BLOBS, MAX_PROGRAMS, MAX_RAW = 99, 256, 255, 255, 127
+MAX_LOADER = 0x32000             # bytes of a boot program that may be only a loader
 ALIGN = 4096
 TYPES = {'MODE1/2048': (1, 2048), 'MODE1/2352': (1, 2352), 'MODE2/2352': (2, 2352), 'AUDIO': (0, 2352)}
 IGNORED = ('REM', 'CATALOG', 'TITLE', 'PERFORMER', 'SONGWRITER', 'ISRC', 'CDTEXTFILE')
@@ -64,7 +80,7 @@ def parse_cue(text):
             if not m:
                 raise DiscError('unsupported FILE line: %s' % line)
             name = (m[1] or m[2]).replace('\\', '/')
-            if name.startswith('/') or '..' in name:
+            if name.startswith('/') or '..' in name.split('/'):
                 raise DiscError('FILE outside the CUE directory: %s' % name)
             files.append((name, []))
             track = None
@@ -207,6 +223,178 @@ def game_id(read_sector, typ, size):
     return None
 
 
+def find_programs(f, h):
+    """[(LBA, bytes)] of every PS-X EXE that starts at a sector of a data track, header included, whether a
+    directory names it or not: some discs have programs inside an archive file. bytes is 0 if the header
+    states addresses no program can have."""
+    found, ssize = [], h['sector_size']
+    ends = [t['lba0'] for t in h['tracks'][1:]] + [h['sector_count']]
+    for t, end in zip(h['tracks'], ends):
+        if not t['type']:
+            continue
+        user = 0 if ssize == 2048 else 24 if t['type'] == 2 else 16
+        for lba in range(t['lba0'], end, 1024):
+            f.seek(h['data_offset'] + lba * ssize)
+            chunk = f.read(min(1024, end - lba) * ssize)
+            at = chunk.find(b'PS-X EXE')
+            while at >= 0:
+                if at % ssize == user:
+                    pc, _, to, size = struct.unpack_from('<IIII', chunk, at + 0x10)
+                    to, pc, first = to & 0x1fffffff, pc & 0x1fffffff, lba + at // ssize
+                    good = 0xe800 <= to <= pc < to + size <= 0x200000 and not pc & 3 and \
+                        first + 1 + (size + 2047) // 2048 <= end
+                    found.append((first, 2048 + size if good else 0))
+                at = chunk.find(b'PS-X EXE', at + 1)
+    return found[:MAX_PROGRAMS]
+
+
+def read_program(f, h, lba, size):
+    """`size` bytes of the program at sector `lba`, user data only."""
+    ssize = h['sector_size']
+    typ = next(t['type'] for t in reversed(h['tracks']) if t['lba0'] <= lba)
+    f.seek(h['data_offset'] + lba * ssize)
+    raw = f.read((size + 2047) // 2048 * ssize)
+    return b''.join(user_data(raw[k:k + ssize], ssize, typ) for k in range(0, len(raw), ssize))[:size]
+
+
+def unpacked_programs(f, h, found, started):
+    """The blob UEXE: what is inside those programs that unpack themselves. started: {LBA of a loader: its program}."""
+    inside = []
+    for lba, size in found:
+        exe = started.get(lba) or (psx_unpack.unpack(read_program(f, h, lba, size)) if size else None)
+        if exe:
+            inside.append((lba, exe))
+    at = -(-(4 + 16 * len(inside)) // 2048) * 2048
+    table, data = [struct.pack('<I', len(inside))], []
+    for lba, exe in inside:
+        exe = exe.ljust(-(-len(exe) // 2048) * 2048, b'\0')
+        table.append(struct.pack('<IIII', lba, at, len(exe), crc32(exe)))
+        data.append(exe)
+        at += len(exe)
+    head = b''.join(table)
+    return head.ljust(-(-len(head) // 2048) * 2048, b'\0') + b''.join(data)
+
+
+def list_files(f, h):
+    """{path: (LBA, bytes)} of the files in the ISO 9660 directories of the first track, as in A\\B.C, no version."""
+    files, seen = {}, set()
+    end = h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+    if not h['tracks'][0]['type'] or end < 17:
+        return {}
+    root = read_program(f, h, 16, 2048)
+    if root[1:6] != b'CD001':
+        return {}
+    left = [(*struct.unpack_from('<I4xI', root, 158), '')]
+    while left:
+        lba, size, path = left.pop()
+        if lba in seen or not 16 < lba < end or size > 1 << 20 or lba + (size + 2047) // 2048 > end:
+            continue
+        seen.add(lba)
+        d = read_program(f, h, lba, (size + 2047) // 2048 * 2048)
+        for pos in range(0, len(d), 2048):
+            stop = pos + 2048
+            while pos < stop - 33 and d[pos] > 33:
+                at, n = struct.unpack_from('<I4xI', d, pos + 2)
+                name = path + d[pos + 33:pos + 33 + d[pos + 32]].decode('latin-1').split(';')[0].upper()
+                if d[pos + 25] & 2:
+                    if d[pos + 32] > 1 or d[pos + 33] > 1:
+                        left.append((at, n, name + '\\'))
+                elif at + (n + 2047) // 2048 <= end:
+                    files.setdefault(name, (at, n))
+                pos += d[pos]
+    return files
+
+
+def boot_path(f, files):
+    """The path of the program that SYSTEM.CNF names."""
+    h = read_header(f)
+    text = read_program(f, h, *files['SYSTEM.CNF'])[:2048].decode('latin-1') if 'SYSTEM.CNF' in files else ''
+    m = re.search(r'BOOT\s*=\s*cdrom:\\*([^;\s]+)', text, re.I)
+    return m[1].upper() if m else 'PSX.EXE'
+
+
+def restarted_program(f, h, found, files):
+    """[(LBA, bytes)] of the boot program if it starts itself again with the BIOS's LoadExec, by its name, else []: it is
+    twice in the list then."""
+    path = boot_path(f, files)
+    lba, size = files.get(path, (0, 0))
+    if not any(p == lba and n for p, n in found) or len(found) >= MAX_PROGRAMS:
+        return []
+    exe = read_program(f, h, lba, size)
+    name = re.search(rb'cdrom0?:\\*' + re.escape(path.encode('latin-1')).replace(rb'\\', rb'\\+'), exe, re.I)
+    return [p for p in found if p[0] == lba][:1] if name and struct.pack('<III', 0x240a00a0, 0x01400008, 0x24090051) in exe else []
+
+
+def started_programs(f, h, found, files):
+    """What the boot program starts if it is only a loader (psx_boot.py): [(LBA, bytes, address, entry)] of programs that
+    are on the disc as they are in memory, and the last one, unpacked, or None."""
+    boot = files.get(boot_path(f, files))
+    if not boot or not any(p[0] == boot[0] and 0 < p[1] <= MAX_LOADER for p in found):
+        return [], None
+    exe = read_program(f, h, *boot)
+    if any(size and read_program(f, h, lba, min(size, 4096)) != exe[:4096] for lba, size in found):
+        return [], None                     # other programs on the disc: it starts those
+    ssize, end = h['sector_size'], h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+
+    def sector(lba):
+        if not 0 <= lba < end:
+            return None
+        f.seek(h['data_offset'] + lba * ssize)
+        raw = f.read(ssize)
+        return raw if ssize == 2352 else bytes(15) + b'\1' + raw + bytes(288)
+    try:
+        console = psx_boot.Console(psx_unpack.unpack(exe) or exe, sector, [t['lba1'] for t in h['tracks']], h['sector_count'],
+                                   files=files)
+    except ValueError:
+        return [], None
+    console.run()
+    main = console.main()
+    if not main:
+        return [], None
+    if main[0]:                             # a file: its own size, the last sector often goes through a buffer
+        sizes = dict(files.values())
+        return [(lba, sizes[lba] if size - 2048 < sizes.get(lba, 0) < size + 2048 else size, to, entry)
+                for lba, size, to, entry in (raw for raw, _ in console.found if raw)], None
+    return [], main[1]
+
+
+def raw_programs(f, h, found, files, started):
+    """The blob REXE: programs without a PS-X EXE header, `started` and those files that are some (psx_raw.py)."""
+    # Not again what is found already, an archive with programs with a header in it included.
+    known, raw = [(lba, size) for lba, size in found] + [p[:2] for p in started], list(started)
+    bases = {to for _, _, to, entry in started if entry == to}      # its loader enters every program at the start
+    for lba, size in sorted(set(files.values())):
+        if psx_raw.LEAST <= size <= psx_raw.MOST and not any(at < lba + (size + 2047) // 2048 and
+                                                             lba < at + (n + 2047) // 2048 for at, n in known):
+            known.append((lba, size))
+            p = psx_raw.program(read_program(f, h, lba, size))
+            if p:
+                to, entry = p
+                raw.append((lba, size, to, entry or (to if to in bases else 0)))
+    raw = sorted(raw)[:MAX_RAW]
+    return (struct.pack('<I', len(raw)) + b''.join(struct.pack('<IIII', *p) for p in raw)).ljust(2048, b'\0')
+
+
+def put_programs(f):
+    """Find the programs, and what is inside the packed ones; [(LBA, bytes, bytes unpacked or 0)]. Those without
+    a header are not in this list."""
+    h = read_header(f)
+    found = find_programs(f, h)
+    files = list_files(f, h)
+    listed = found + restarted_program(f, h, found, files)
+    data = struct.pack('<I', len(listed)) + b''.join(struct.pack('<II', *p) for p in listed)
+    started, program = started_programs(f, h, found, files)
+    unpacked = unpacked_programs(f, h, found, {files[boot_path(f, files)][0]: program} if program else {})
+    inside = {lba: size for lba, _, size, _ in
+              struct.iter_unpack('<IIII', unpacked[4:4 + 16 * struct.unpack_from('<I', unpacked)[0]])}
+    raw = raw_programs(f, h, found, files, started)
+    for tag, b, some in ('PEXE', data, True), ('UEXE', unpacked, inside), ('REXE', raw, any(raw[:4])):
+        old = get_blob(f, tag)
+        if old != b and (some or old is not None):    # no UEXE and no REXE in most images
+            put_blob(f, tag, b)
+    return [(lba, size, inside.get(lba, 0)) for lba, size in found]
+
+
 def directory_bytes(gen, blobs):
     body = b''.join(struct.pack('<4sIII', tag, off, size, crc) for tag, off, size, crc in blobs)
     head = struct.pack('<IIII', gen, len(blobs), 0, 0)
@@ -307,9 +495,22 @@ def get_blob(f, tag):
     return None
 
 
-def pack(cue, out):
+PROTECTED = re.compile(rb'\0[\x18\x28\x38\x48\x58][\x80-\x9f]\x40')     # mtc0 to a debug register of the CPU
+
+
+def checks_subchannel(code):
+    """Is Sony's protection of European discs (LibCrypt) in it? That keeps its key in the CPU's debug registers, which games
+    do not use otherwise."""
+    found = [(m.start(), m[0][1]) for m in PROTECTED.finditer(code) if not m.start() & 3]
+    return any(len({register for at, register in found[k:] if at < first + 2048}) >= 3 for k, (first, _) in enumerate(found))
+
+
+def pack(cue, out, text=None, progress=None, warn=None):
+    """text: the CUE sheet (bytes) of an image that has none; cue then only names the folder and the title.
+    progress(done, total) is called with the bytes written so far; an exception from it ends the work.
+    warn(text) is called if the image is made, but the game may not run from it."""
     cue = pathlib.Path(cue)
-    cue_text = cue.read_bytes()
+    cue_text = cue.read_bytes() if text is None else text
     files = parse_cue(cue_text.decode('latin-1'))
     paths = [cue.parent / name for name, _ in files]
     for p in paths:
@@ -327,6 +528,8 @@ def pack(cue, out):
     out = pathlib.Path(out)
     total = hashlib.sha1()
     srcf = []
+    protected = False
+    done, whole = 0, sum(count for _, _, _, count in runs) * ssize
     with open(out, 'w+b') as f:
         f.write(b'\0' * DATA_OFFSET)
         handles = [open(p, 'rb') for p in paths]
@@ -336,6 +539,7 @@ def pack(cue, out):
                 f.seek(DATA_OFFSET + lba * ssize)
                 if fi is None:
                     f.write(b'\0' * (count * ssize))
+                    done += count * ssize
                     continue
                 h = handles[fi]
                 h.seek(first * ssize)
@@ -346,7 +550,11 @@ def pack(cue, out):
                         raise DiscError('%s shrank while reading' % paths[fi])
                     hashes[fi].update(chunk)
                     f.write(chunk)
+                    protected = protected or not subq and checks_subchannel(chunk)
                     left -= len(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, whole)
             for p, size, h in zip(paths, sizes, hashes):
                 srcf.append((p.name, size, h.digest()))
             for _, _, d in srcf:
@@ -375,6 +583,10 @@ def pack(cue, out):
             put_blob(f, 'GMID', gid.encode('ascii'))
         if subq_path:
             put_blob(f, 'LSD ' if subq_path.suffix.lower() == '.lsd' else 'SBI ', subq_path.read_bytes())
+        put_programs(f)
+    if protected and warn and (gid or '')[:4] in ('SCES', 'SLES', 'SCED', 'SLED'):
+        warn('This game checks the copy protection of European discs (LibCrypt). There is no %s beside its image: '
+             'without that file it may stop or fail later on.' % cue.with_suffix('.sbi').name)
     return out
 
 
@@ -538,6 +750,8 @@ def info(image):
             extra = ''
             if tag in (b'GMID', b'NAME'):
                 extra = ' ' + get_blob(f, tag).decode('utf-8', 'replace')
+            elif tag in (b'PEXE', b'UEXE'):
+                extra = ' %d programs' % struct.unpack_from('<I', get_blob(f, tag))
             print('  blob %r at %#x, %d bytes%s' % (tag.decode('ascii'), off, n, extra))
 
 
@@ -551,10 +765,11 @@ def main(argv=None):
     p = sub.add_parser('put'); p.add_argument('image'); p.add_argument('tag'); p.add_argument('file')
     p = sub.add_parser('get'); p.add_argument('image'); p.add_argument('tag'); p.add_argument('file')
     p = sub.add_parser('compact'); p.add_argument('image'); p.add_argument('-o', '--out')
+    p = sub.add_parser('programs'); p.add_argument('image')
     a = ap.parse_args(argv)
     try:
         if a.cmd == 'pack':
-            print(pack(a.cue, a.out or pathlib.Path(a.cue).with_suffix('.mmcd')))
+            print(pack(a.cue, a.out or pathlib.Path(a.cue).with_suffix('.mmcd'), warn=lambda text: print('Warning: ' + text, file=sys.stderr)))
         elif a.cmd == 'unpack':
             unpack(a.image, a.out)
         elif a.cmd == 'verify':
@@ -568,6 +783,10 @@ def main(argv=None):
             with open(a.image, 'r+b') as f:
                 read_header(f)
                 put_blob(f, a.tag, pathlib.Path(a.file).read_bytes())
+        elif a.cmd == 'programs':
+            with open(a.image, 'r+b') as f:
+                for lba, size, inside in put_programs(f):
+                    print('LBA %6d  %7d bytes%s' % (lba, size, ', unpacked %d' % inside if inside else ''))
         elif a.cmd == 'compact':
             print('reclaimed %d bytes' % compact(a.image, a.out))
         elif a.cmd == 'get':

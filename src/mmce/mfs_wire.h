@@ -40,6 +40,8 @@ enum {
     MFS_GET_SUBQ = 0x15,
     MFS_OPEN_DISC_BLOB = 0x16,
     MFS_GET_SUBQ_AT = 0x17,
+    MFS_SET_DISC_OVERLAY = 0x19,
+    MFS_CHANGE_DISC = 0x1b,
 };
 
 /**

@@ -148,8 +148,7 @@ static int receive_pipelined(uint8_t *data, uint32_t length) {
         }
     }
     /* At fast rates ACK pulses can merge, so the latched IRQ does not
-       identify the last byte. Let the last pulse finish before the caller
-       clocks the next field. */
+       identify the last byte. Let the last pulse finish before the next byte. */
     util_delay_us(8);
     return wait_ack_quiet() ? SIO_OK : SIO_ACK_TIMEOUT;
 }
@@ -188,8 +187,17 @@ static int bus_receive_block(void *ctx, uint8_t *data, uint32_t length, sio_bloc
         return SIO_OK;
     }
     (void)util_ticks32();
-    error = ack == SIO_BLOCK_ACK_LAST ? receive_pipelined(data, length)
-                                      : receive_each(data, length);
+    /* The device ACKs the last byte only when it knows what follows the block,
+       up to a millisecond later while its SD card is slow, so that byte is
+       received with its own ACK. */
+    error = SIO_OK;
+    if (ack == SIO_BLOCK_ACK_LAST && length > 1U) {
+        error = receive_pipelined(data, length - 1U);
+        data += length - 1U;
+        length = 1U;
+    }
+    if (!error)
+        error = receive_each(data, length);
     (void)util_ticks32();
     return error;
 }

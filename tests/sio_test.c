@@ -13,6 +13,7 @@ static uint16_t timer, timer_mode, mode, control, reload;
 static uint8_t replies[256];
 static unsigned sent, consumed, max_inflight, status_calls, rx_delay, remaining_delay;
 static bool tx_stalled, rx_stalled, ack_stalled, require_rx_drain, parity_error;
+static unsigned no_ack_from; /* the device does not ACK this byte (1-based) yet */
 
 static uint16_t *register16(uintptr_t address) {
     switch (address) {
@@ -32,7 +33,9 @@ static uint16_t *register16(uintptr_t address) {
 }
 
 static uint32_t status(void) {
-    uint32_t value = ack_stalled ? SIO_STAT_ACK_LOW : SIO_STAT_ACK_IRQ;
+    uint32_t value = ack_stalled                          ? SIO_STAT_ACK_LOW
+                     : no_ack_from && sent >= no_ack_from ? 0
+                                                          : SIO_STAT_ACK_IRQ;
     ++status_calls;
     if (!tx_stalled && (!require_rx_drain || consumed == sent))
         value |= SIO_STAT_TX_READY;
@@ -76,7 +79,7 @@ static uint8_t read_data(void) {
 #include "sio/transport.c"
 
 static void reset_peer(void) {
-    sent = consumed = max_inflight = status_calls = remaining_delay = 0;
+    sent = consumed = max_inflight = status_calls = remaining_delay = no_ack_from = 0;
     tx_stalled = rx_stalled = ack_stalled = require_rx_drain = parity_error = false;
 }
 
@@ -115,7 +118,11 @@ int main(void) {
     assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_EACH) == SIO_TX_TIMEOUT);
     assert(sent == 0);
     reset_peer();
-    ack_stalled = true; /* The pipeline checks the ACK once, at the block end. */
+    ack_stalled = true; /* The pipeline checks the ACK once, before the last byte. */
+    assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_LAST) == SIO_ACK_TIMEOUT);
+    assert(sent == sizeof(data) - 1 && consumed == sent);
+    reset_peer();
+    no_ack_from = sizeof(data); /* The last byte's own ACK is required. */
     assert(bus_receive_block(NULL, data, sizeof(data), SIO_BLOCK_ACK_LAST) == SIO_ACK_TIMEOUT);
     assert(sent == sizeof(data) && consumed == sent);
 

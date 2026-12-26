@@ -3,6 +3,35 @@
 All notable changes to ps1-mmce. Versions follow [Semantic Versioning](https://semver.org/):
 the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
+## 1.1.0 (unreleased)
+
+- Disc images (experimental): `mmce_fs_set_disc_overlay()` and command `19`
+  SET_DISC_OVERLAY, which serves sectors of the mounted disc from a blob of the
+  image.
+- Disc images (experimental): playlists (`.m3u`) for OPEN_DISC, and
+  `mmce_fs_change_disc()` with command `1B` CHANGE_DISC, for games on several
+  discs.
+- Disc images: `mmce_disc.py pack` stores a list of all programs on the disc
+  (blob `PEXE`), including those inside archive files. `mmce_disc.py programs`
+  adds it to existing images. For programs that use the module, `pack()` takes
+  the text of a CUE sheet and a function that is told the progress.
+  A boot program that starts itself again is in the list twice.
+- Disc images: programs that unpack themselves (Gran Turismo, Lunar) are run on
+  a model of the CPU (`tools/psx_unpack.py`); the program inside is stored in
+  the blob `UEXE`.
+- Disc images: programs without a PS-X EXE header are listed in the blob `REXE`:
+  plain files (`tools/psx_raw.py`), and what a boot program that is only a loader
+  reads and starts. `tools/psx_boot.py` finds that by running the boot program on
+  a model of the console; a program that comes packed goes to `UEXE`. A program that
+  only waits in a loop is recognised and left at once.
+- Disc images: `mmce_disc.py pack` warns if the disc looks like one with LibCrypt
+  and has no `.sbi` or `.lsd` file beside it.
+- Fixed: `mmce_disc.py pack` refused CUE sheets that name a file with "..", as in
+  `Gex 3... (USA).bin`.
+- Fixed: a pipelined block (ACK LAST) did not wait for the ACK of its last byte.
+  While the SD card was slow, the next field was read too early (0xFF) and the
+  read failed.
+
 ## 1.0.0 (2026-12-10)
 
 First stable release.

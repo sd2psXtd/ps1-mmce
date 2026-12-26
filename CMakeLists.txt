@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ps1_mmce VERSION 1.0.0 LANGUAGES C)
+project(ps1_mmce VERSION 1.1.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -76,6 +76,8 @@ if(PS1_MMCE_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME mmce_disc_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/mmce_disc_test.py)
+        add_test(NAME psx_unpack_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/psx_unpack_test.py)
+        add_test(NAME psx_boot_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/psx_boot_test.py)
     endif()
     target_link_libraries(sdk_test PRIVATE PSX::Card PSX::MMCE)
     # README examples: compiled and linked against the libraries, never run.

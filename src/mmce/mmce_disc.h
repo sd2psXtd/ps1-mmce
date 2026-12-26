@@ -130,4 +130,37 @@ int mmce_fs_open_disc_blob(const sio_bus_t *bus, unsigned slot, uint8_t disc,
                            const char tag[4], uint8_t access, uint8_t *handle,
                            uint8_t *result);
 
+/** @brief Added to an LBA (or, times the sector size, to an offset in "SECT"):
+ * the same sector, readable even if the active overlay guards it. */
+#define MMCE_FS_DISC_OVERLAY_WINDOW 0x80000U
+/** @brief Most runs one overlay can have. */
+#define MMCE_FS_DISC_OVERLAY_RUNS 256U
+
+/**
+ * @brief Let sectors of the mounted disc be read from a blob instead of the
+ * image (SET_DISC_OVERLAY). Replaces the overlay that was active.
+ * @param tag The blob with the overlay (doc/ps1-mmce-disc.md, section 19), or
+ * four zero bytes for none.
+ * @param guard Bit n: sectors of group n are not readable except through
+ * #MMCE_FS_DISC_OVERLAY_WINDOW.
+ * @note Affects every read of the disc's sectors, "SECT" views included, until
+ * the disc is closed. After an error no overlay is active.
+ */
+int mmce_fs_set_disc_overlay(const sio_bus_t *bus, unsigned slot, uint8_t disc,
+                             const char tag[4], uint32_t guard, uint8_t *result);
+
+/** @brief #mmce_fs_change_disc: the next disc, after the last one the first. */
+#define MMCE_FS_DISC_NEXT 0U
+
+/**
+ * @brief Put another image of the playlist behind the same disc handle
+ * (CHANGE_DISC). For a disc opened with a playlist (.m3u) as the image.
+ * @param number The disc's place in the list, from 1, or #MMCE_FS_DISC_NEXT.
+ * @note Read-only views stay open and show the new image, from position 0. Each
+ * disc has the overlay that was set while it was mounted. After an error the old
+ * disc is still there; MMCE_FS_RESULT_RANGE: the list has no such disc.
+ */
+int mmce_fs_change_disc(const sio_bus_t *bus, unsigned slot, uint8_t disc,
+                        uint8_t number, uint8_t *result);
+
 #endif

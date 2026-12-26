@@ -45,7 +45,14 @@ def iso_sectors():
     d[0:len(rec)] = rec
     out[18] = mode2(d)
     out[20] = mode2(text)
+    # a program no directory names (LBA 25, 1 sector of text) and a header with an impossible address (LBA 28)
+    out[25] = mode2(program(0x80010000, 2048))
+    out[28] = mode2(program(0x00000400, 2048))
     return out
+
+
+def program(at, size):
+    return b'PS-X EXE' + bytes(8) + struct.pack('<IIII', at, 0, at, size) + bytes(2016)
 
 
 def main():
@@ -86,6 +93,55 @@ def main():
         assert md.get_blob(f, 'GMID') == b'SLUS_123.45'
         assert md.get_blob(f, 'NAME') == b'game'
         assert md.get_blob(f, 'SBI ') == bytes(sbi)
+        assert md.get_blob(f, 'PEXE') == struct.pack('<5I', 2, 25, 4096, 28, 0) and md.get_blob(f, 'UEXE') is None
+    # a European game whose code keeps something in the CPU's debug registers, with and without its .sbi
+    pal = root / 'pal'
+    pal.mkdir()
+    code = bytearray(2048)
+    struct.pack_into('<4I', code, 100, 0x40821800, 0x40825800, 0, 0x40822800)
+    assert md.checks_subchannel(bytes(code)) and not md.checks_subchannel(bytes(code[1:])) and not md.checks_subchannel(bytes(code[:112]))
+    data = bytearray(a[:30 * 2352].replace(b'SLUS_123.45', b'SLES_123.45'))
+    data[27 * 2352:28 * 2352] = mode2(bytes(code))
+    (pal / 'game.bin').write_bytes(data)
+    (pal / 'game.cue').write_text('FILE "game.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
+    told = []
+    md.pack(pal / 'game.cue', pal / 'game.mmcd', warn=told.append)
+    assert len(told) == 1 and 'game.sbi' in told[0], told
+    (pal / 'game.sbi').write_bytes(bytes(sbi))
+    md.pack(pal / 'game.cue', pal / 'game.mmcd', warn=told.append)
+    (pal / 'game.sbi').unlink()
+    (pal / 'game.bin').write_bytes(data.replace(b'SLES_123.45', b'SLUS_123.45'))
+    md.pack(pal / 'game.cue', pal / 'game.mmcd', warn=told.append)
+    assert len(told) == 1, told
+    # an image without a CUE sheet; the report of what is done; an exception ends it
+    seen = []
+    text = b'FILE "Game (Track 3).bin" BINARY\r\n  TRACK 01 MODE2/2352\r\n    INDEX 01 00:00:00\r\n'
+    alone = md.pack(root / 'Alone.cue', root / 'alone.mmcd', text, lambda done, whole: seen.append((done, whole)))
+    assert seen == [(23520, 23520)] and md.verify(alone)[0]['sector_count'] == 10
+    with open(alone, 'rb') as f:
+        assert md.get_blob(f, 'NAME') == b'Alone' and md.get_blob(f, 'CUE ') == text
+
+    def stop(done, whole):
+        raise KeyboardInterrupt
+    try:
+        md.pack(root / 'Alone.cue', root / 'alone.mmcd', text, stop)
+        assert False, 'not stopped'
+    except KeyboardInterrupt:
+        pass
+    with open(img, 'r+b') as f:                       # the same list again: nothing is written
+        assert md.put_programs(f) == [(25, 4096, 0), (28, 0, 0)] and md.read_directory(f)[0] == gen
+        # the boot program twice, if it has its own name and the BIOS's LoadExec
+        stub = struct.pack('<III', 0x240a00a0, 0x01400008, 0x24090051)
+        files = {'SYSTEM.CNF': (20, 40), 'SLUS_123.45': (25, 4096)}
+        found = [(25, 4096), (28, 0)]
+        for text, again in ((stub + b'cdrom:\\SLUS_123.45;1', [(25, 4096)]), (stub + b'cdrom:slus_123.45', [(25, 4096)]),
+                            (stub + b'cdrom:\\SLUS_123.46;1', []), (b'cdrom:\\SLUS_123.45;1', [])):
+            f.seek(h['data_offset'] + 26 * 2352 + 24)
+            f.write(text.ljust(64, b'\0'))
+            assert md.restarted_program(f, h, found, files) == again, text
+        assert md.restarted_program(f, h, [(28, 0)], files) == [] and md.restarted_program(f, h, found, {}) == []
+        f.seek(h['data_offset'] + 26 * 2352)
+        f.write(sector(26, 0))
     # put / replace through the A/B directory
     with open(img, 'r+b') as f:
         md.put_blob(f, 'XAPP', b'pack v1')

@@ -1181,6 +1181,32 @@ static void test_disc_subq_blob(void) {
     next_transfer();
     assert(mmce_fs_open_disc_blob(&link, 1, 5, "XAPP", MMCE_FS_BLOB_REPLACE, &handle, &result) == 0);
     assert(result == MMCE_FS_RESULT_OK && handle == 0x11);
+    /* SET_DISC_OVERLAY: disc, tag, guard:u32; BUSY, result frame on POLL. */
+    reset_script();
+    head(0x19);
+    add(5, 0, 1);
+    add('X', 0, 1); add('O', 0, 1); add('V', 0, 1); add('L', 0, 1);
+    add(0x80, 0, 1); add(0, 0, 1); add(0x01, 0, 1); add(0x02, 0, 1);
+    busy();
+    next_transfer();
+    poll_head();
+    add(0, 0x03, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_set_disc_overlay(&link, 1, 5, "XOVL", 0x80000102U, &result) == 0);
+    assert(result == MMCE_FS_RESULT_INVALID);
+    assert(mmce_fs_set_disc_overlay(&link, 1, 5, 0, 0, &result) == MMCE_FS_ARGUMENT);
+    /* CHANGE_DISC: disc, number; BUSY, result frame on POLL. */
+    reset_script();
+    head(0x1b);
+    add(5, 0, 1); add(3, 0, 1);
+    busy();
+    next_transfer();
+    poll_head();
+    add(0, 0x0e, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_change_disc(&link, 1, 5, 3, &result) == 0 && result == MMCE_FS_RESULT_RANGE);
 }
 
 int main(void) {
