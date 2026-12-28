@@ -100,6 +100,18 @@ def blobs(d, files, size=2352):
 def words(w): return struct.pack('<%dI' % len(w), *w)
 
 
+def library(to):
+    """Functions that call one another, and the table with the addresses of the CD chip's registers that one of them uses."""
+    sizes, starts, code = [24 + k * k % 41 for k in range(40)], [], []
+    for n in sizes: starts.append(sum(sizes[:len(starts)]))
+    table = to + 4 * sum(sizes)
+    for k, n in enumerate(sizes):
+        code += [0x27bdffe0, 0x0c000000 | (to & 0xfffffff) + 4 * starts[k * 7 % 40] >> 2] + [0] + ([lui(2, table + 0x8000 >> 16), addiu(2, 2, table & 0xffff)] if k == 5 else [0, 0]) + \
+            [0x34020000 | k] * (n - 8) + [0x27bd0020, jr(RA), 0]
+    data = words(code + [0x1f801800, 0x1f801801, 0x1f801802, 0x1f801803])
+    return data + bytes(-len(data) % 2048)
+
+
 def main():
     to = 0x80040000
     big = real(to) + [0x55550000 + k for k in range(pb.BIG // 4)]
@@ -142,6 +154,11 @@ def main():
                       {'BOOT.EXE': (22, start), 'GAME.DAT': (DATA, packed), 'OTHER.EXE': (DATA + sectors, exe(to, to, real(to)))}):
             rexe, uexe, _ = blobs(d, files)
             assert not rexe and uexe is None
+        # an archive with pieces of a game, one with a CD library: that piece alone, without an entry
+        piece = library(0x80100000)
+        archive = bytes(range(256)) * 24 + piece + b'\x55' * pr.GAP + library(0x80120000)[:4096]
+        rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, start), 'OTHER.EXE': (DATA, exe(to, to, real(to))), 'GAME.DAT': (DATA + sectors, archive)})
+        assert rexe == [(DATA + sectors + 3, len(piece), 0x80100000, 0)] and uexe is None
         # a loader that never finds what it wants
         rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, loader()), 'GAME.DAT': (DATA, packed)})
         assert not rexe and uexe is None
@@ -158,6 +175,13 @@ def main():
     assert pr.program(b'PS-X EXE' + program[8:]) is None and pr.program(program[:4000]) is None
     assert pr.program(words(code + calls).ljust(8192, b'\0')) is None        # nothing of the CD chip
     assert pr.program(program.replace(words([0x24420004]), words([0x24420008]))) == (0x80020000, 0)
+    # a program that calls one function of it, not the start-up code: that is the entry
+    inside = 0x80020000 + 4 * starts[7]
+    body = [0x27bdffe0, *address(2, inside), jalr(2), 0, 0x27bd0020, jr(RA), 0]
+    assert pr.called(exe(0x80010000, 0x80010000, body), program, 0x80020000, 0x80020000) == inside
+    assert pr.called(exe(0x80010000, 0x80010000, [0x0c000000 | (inside & 0xfffffff) >> 2, 0]), program, 0x80020000, 0x80020000) == inside
+    assert pr.called(exe(0x80010000, 0x80010000, body + [0x0c008000, 0]), program, 0x80020000, 0x80020000) is None     # that, too
+    assert pr.called(exe(0x80010000, 0x80010000, body + address(2, inside + 4 * (starts[8] - starts[7])) + [jalr(2)]), program, 0x80020000, 0x80020000) is None
     print('psx_boot tests passed')
 
 

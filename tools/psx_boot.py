@@ -25,6 +25,7 @@ QUIET = 1500                    # frames without a word from the CD drive: the l
 BIG = 0x38000                   # a program of this size is the game, no loader and no film player (the smallest one seen has 242 KiB)
 BACK, EXEC_BACK = 0x200, 0x204  # where a call from the model returns to
 GPU_READY = 0x1c002000
+DATA = 0x10000                  # this much above the stack is data
 
 
 class Leave(Exception):
@@ -63,6 +64,7 @@ class Console(psx_unpack.Machine):
         self.heap = self.seed = 0
         self.handles, self.depth, self.chain, self.saved = {}, 0, False, []
         self.heard = 0              # the last frame with a word from the CD drive
+        self.own = struct.unpack_from('<I', exe, 0x18)[0] & RAM - 1      # where the loader itself is
         self.found, self.entered = [], None         # (where it is on the disc, program) of each with a CD library; registers of the last
         for table, at, count in ((0xa0, 0x200 + 0x600, 0xc0), (0xb0, 0xb00, 0x60), (0xc0, 0xe00, 0x20)):
             for i in range(count):
@@ -106,9 +108,16 @@ class Console(psx_unpack.Machine):
     def image(self, stage):
         """The program as a PS-X EXE. The stack is not part of it; its arguments are set by a few instructions before it."""
         pc, r, now, before = stage
-        stack = r[29] & RAM - 1 & ~2047
-        if stack > pc & RAM - 1: now = now[:stack] + before[stack:]
+        stack = end = r[29] & RAM - 1 & ~2047
+        if stack > pc & RAM - 1:
+            # Data the loader put right above the stack belongs to the program (V.I.P. has its models there).
+            while end < (self.own if self.own > stack else RAM) and now[end:end + 2048] != before[end:end + 2048]: end += 2048
+            data = now[:end]
+            now = now[:stack] + before[stack:]
         inside = psx_unpack.program((pc, r, now, before))
+        if inside and end - stack >= DATA:
+            lo, = struct.unpack_from('<I', inside, 0x18)
+            inside = inside[:0x1c] + struct.pack('<I', end - (lo & RAM - 1)) + inside[0x20:2048] + data[lo & RAM - 1:]
         if not inside or not any(r[4:6]): return inside
         lo, size = struct.unpack_from('<2I', inside, 0x18)
         if lo & RAM - 1 < 0x10800: return inside

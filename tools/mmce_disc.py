@@ -41,6 +41,7 @@ MAGIC = b'MMCEDISC'
 VERSION = 1
 DATA_OFFSET = 0x4000
 TRACKS_AT, SUBQ_AT, DIR_A, DIR_B = 0x200, 0xa00, 0x2000, 0x3000
+PART_SECTORS = 128                                  # looked at on both sides of such a table
 MAX_TRACKS, MAX_SUBQ, MAX_BLOBS, MAX_PROGRAMS, MAX_RAW = 99, 256, 255, 255, 127
 MAX_LOADER = 0x32000             # bytes of a boot program that may be only a loader
 ALIGN = 4096
@@ -248,6 +249,26 @@ def find_programs(f, h):
     return found[:MAX_PROGRAMS]
 
 
+def find_register_tables(f, h):
+    """[(LBA, offset in its user data)] of every table with the addresses of the CD controller's registers in the first track."""
+    found, ssize = [], h['sector_size']
+    end = h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+    if not h['tracks'][0]['type']:
+        return []
+    user = 0 if ssize == 2048 else 24 if h['tracks'][0]['type'] == 2 else 16
+    for lba in range(0, end, 1024):
+        f.seek(h['data_offset'] + lba * ssize)
+        chunk = f.read(min(1024, end - lba) * ssize)
+        for table in psx_raw.REGISTERS:
+            at = chunk.find(table)
+            while at >= 0:
+                offset = at % ssize - user
+                if 0 <= offset <= 2032 and not offset & 3:
+                    found.append((lba + at // ssize, offset))
+                at = chunk.find(table, at + 4)
+    return sorted(found)
+
+
 def read_program(f, h, lba, size):
     """`size` bytes of the program at sector `lba`, user data only."""
     ssize = h['sector_size']
@@ -363,14 +384,30 @@ def raw_programs(f, h, found, files, started):
     # Not again what is found already, an archive with programs with a header in it included.
     known, raw = [(lba, size) for lba, size in found] + [p[:2] for p in started], list(started)
     bases = {to for _, _, to, entry in started if entry == to}      # its loader enters every program at the start
+    boot = files.get(boot_path(f, files))
+    exe = read_program(f, h, *boot) if boot and any(p[0] == boot[0] for p in found) else b''
     for lba, size in sorted(set(files.values())):
         if psx_raw.LEAST <= size <= psx_raw.MOST and not any(at < lba + (size + 2047) // 2048 and
                                                              lba < at + (n + 2047) // 2048 for at, n in known):
-            known.append((lba, size))
-            p = psx_raw.program(read_program(f, h, lba, size))
+            data = read_program(f, h, lba, size)
+            p = psx_raw.program(data)
             if p:
+                known.append((lba, size))
                 to, entry = p
+                if entry and exe:
+                    entry = psx_raw.called(exe, data, to, entry) or entry
                 raw.append((lba, size, to, entry or (to if to in bases else 0)))
+    # Parts of larger files: an archive with pieces of the game that come over one another, some with a CD library (Madden NFL 97).
+    for lba, offset in find_register_tables(f, h):
+        if any(at <= lba < at + (max(n, 1) + 2047) // 2048 for at, n in known):
+            continue
+        disc = h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+        at, n = next(((at, n) for at, n in files.values() if at <= lba < at + (n + 2047) // 2048), (0, disc * 2048))
+        first, end = max(at, lba - PART_SECTORS), min(at + (n + 2047) // 2048, lba + PART_SECTORS)
+        p = psx_raw.part(read_program(f, h, first, (end - first) * 2048), (lba - first) * 2048 + offset)
+        if p:
+            known.append((first + p[0] // 2048, p[1] - p[0]))
+            raw.append((*known[-1], p[2], 0))
     raw = sorted(raw)[:MAX_RAW]
     return (struct.pack('<I', len(raw)) + b''.join(struct.pack('<IIII', *p) for p in raw)).ljust(2048, b'\0')
 

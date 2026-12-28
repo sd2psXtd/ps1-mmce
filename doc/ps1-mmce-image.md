@@ -204,7 +204,8 @@ of the console (`tools/psx_boot.py`: CPU, interrupts, BIOS calls, CD drive, DMA)
 until a program with a CD library of its own has been entered. A program that is
 in memory as it is on the disc goes to `REXE`, any other to `UEXE` with the `LBA`
 of the boot program: what the client then starts in its place is the real
-program, with everything the loader had put into memory. If the loader goes
+program, with everything the loader had put into memory, data right above its
+stack included (V.I.P.). If the loader goes
 on with another packed program, or none of a game's size (224 KiB) is entered,
 nothing is listed: a client could change only a part of the game.
 
@@ -213,8 +214,11 @@ has those that the model found and those plain files that are programs by their
 contents (Diablo, Madden NFL 2005; `tools/psx_raw.py`): they hold the addresses
 of the CD controller's registers, and only one load address makes the targets of
 their calls the starts of their functions. The entry is the address at which the
-program is entered. It is 0 for a file in which it was not found, a part of a
-program for example. At most 127 are listed.
+program is entered: its start-up code, or the one function of it that the boot
+program calls instead. It is 0 for a file in which it was not found, a part of a
+program for example. Pieces inside of an archive are listed too, if they have a
+CD library (Madden NFL 97): from the first to the last function that calls among
+them lead to, in whole sectors, with the entry 0. At most 127 are listed.
 
 Tags are four ASCII characters, padded with spaces. The tags above are defined
 by this document. Clients store their own data under any other tag; tags
