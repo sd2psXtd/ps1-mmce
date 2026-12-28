@@ -65,6 +65,16 @@ def msf(text):
     return (int(m[1]) * 60 + int(m[2])) * 75 + int(m[3])
 
 
+def cue_string(data):
+    """The text of a CUE sheet: UTF-8 (chdman, new editors, with or without a mark at its start) or what Windows had before."""
+    for encoding in 'utf-8-sig', 'cp1252':
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return data.decode('latin-1')
+
+
 def parse_cue(text):
     """Files [(name, [tracks])], track = dict(number, type, size, control, index0, index1, pregap)."""
     files, track = [], None
@@ -548,7 +558,7 @@ def pack(cue, out, text=None, progress=None, warn=None):
     warn(text) is called if the image is made, but the game may not run from it."""
     cue = pathlib.Path(cue)
     cue_text = cue.read_bytes() if text is None else text
-    files = parse_cue(cue_text.decode('latin-1'))
+    files = parse_cue(cue_string(cue_text))
     paths = [cue.parent / name for name, _ in files]
     for p in paths:
         if not p.exists():
@@ -647,7 +657,7 @@ def unpack(image, outdir):
         if cue_text is None or srcf is None:
             raise DiscError('image has no CUE/SRCF blob: cannot rebuild the source files')
         src = parse_srcf(srcf)
-        files = parse_cue(cue_text.decode('latin-1'))
+        files = parse_cue(cue_string(cue_text))
         if [pathlib.PurePath(n).name for n, _ in files] != [s[0] for s in src]:
             raise DiscError('SRCF does not match the CUE')
         _, runs, leadout = layout(files, [s[1] for s in src])
@@ -696,7 +706,7 @@ def verify(image):
         src = get_blob(f, 'SRCF')
         cue_text = get_blob(f, 'CUE ')
         if src is not None and cue_text is not None:
-            files = parse_cue(cue_text.decode('latin-1'))
+            files = parse_cue(cue_string(cue_text))
             entries = parse_srcf(src)
             _, runs, leadout = layout(files, [s[1] for s in entries])
             if leadout != h['sector_count']:

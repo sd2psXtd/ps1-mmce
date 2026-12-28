@@ -16,6 +16,8 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
   adds it to existing images. For programs that use the module, `pack()` takes
   the text of a CUE sheet and a function that is told the progress.
   A boot program that starts itself again is in the list twice.
+- Disc images: `mmce_disc.py` reads CUE sheets in UTF-8 (with or without a byte
+  order mark) as well as in the old Windows encoding.
 - Disc images: programs that unpack themselves (Gran Turismo, Lunar) are run on
   a model of the CPU (`tools/psx_unpack.py`); the program inside is stored in
   the blob `UEXE`.
