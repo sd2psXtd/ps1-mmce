@@ -159,6 +159,24 @@ def main():
         archive = bytes(range(256)) * 24 + piece + b'\x55' * pr.GAP + library(0x80120000)[:4096]
         rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, start), 'OTHER.EXE': (DATA, exe(to, to, real(to))), 'GAME.DAT': (DATA + sectors, archive)})
         assert rexe == [(DATA + sectors + 3, len(piece), 0x80100000, 0)] and uexe is None
+        # the program behind the boot program uses the boot program's CD library: it is no program of its own
+        behind = LOADER + 0x800
+        part = words([jr(RA), 0] + [0x55550000 + k for k in range(pb.BIG // 4)])
+        code = read(DATA, behind, -(-len(part) // 2048)), address(T0, LOADER + 0x7f0), [sw(T0, 0, T0)]
+        boot = loader(*code, start=call(behind))
+        assert len(boot) <= 4096
+        rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, boot), 'GAME.DAT': (DATA, part)})
+        assert not rexe and uexe is None
+        # a packed one that calls many functions of the boot program is a part of the same game; one with data that only looks like it is not
+        parts = [read(DATA, 0x80100000, sectors), decode(0x80100000, to, len(packed))]
+        end = call(to) + bios(0xa0, 0x3a) + [0]
+        first = LOADER + 4 * (sum(map(len, parts)) + len(end))
+        for inside, alone in ([jr(RA), 0], False), ([0x34020001, 0], True):
+            boot = loader(*parts, start=end + inside * 20)
+            game = words([w ^ 0xffff for w in real(to) + [0x0c000000 | (first + 8 * k & 0xfffffff) >> 2 for k in range(20)] + big[len(real(to)) + 20:]])
+            assert len(game) == len(packed)
+            rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, boot), 'GAME.DAT': (DATA, game)})
+            assert not rexe and (uexe is not None) == alone
         # a loader that never finds what it wants
         rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, loader()), 'GAME.DAT': (DATA, packed)})
         assert not rexe and uexe is None

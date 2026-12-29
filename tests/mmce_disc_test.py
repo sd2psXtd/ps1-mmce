@@ -212,6 +212,15 @@ def main():
         raise AssertionError('corrupt header not detected')
     except md.DiscError:
         pass
+    # a part that is found twice is one program: the library's last register table lies past what the calls of the first find lead to
+    end = {20: 0x15000, 16 + 42: 0x15800}
+    saved = md.find_register_tables, md.read_program, md.boot_path, md.PART_SECTORS, md.psx_raw.part
+    md.find_register_tables, md.read_program = lambda f, h: [(lba, 0) for lba in end], lambda f, h, lba, size: lba
+    md.boot_path, md.PART_SECTORS = lambda f, files: '', 1000      # part() gets the data from sector 0 on
+    md.psx_raw.part = lambda data, table: (16 * 2048, 16 * 2048 + end[table // 2048], 0x80110000)
+    b = md.raw_programs(None, {'tracks': [{'lba0': 0}], 'sector_count': 1000}, [], {}, [])
+    assert struct.unpack_from('<5I', b) == (1, 16, 0x15800, 0x80110000, 0), b[:36]
+    md.find_register_tables, md.read_program, md.boot_path, md.PART_SECTORS, md.psx_raw.part = saved
     # unsupported input is refused
     (root / 'bad.cue').write_text('FILE "x.bin" BINARY\n  TRACK 01 MODE2/2336\n    INDEX 01 00:00:00\n')
     try:

@@ -21,6 +21,7 @@ ANSWER, SECOND, SECTOR = 1500, 6000, 6000   # until a CD command is answered, an
 AFTER = 40_000_000              # instructions a program found may run on to show that it is a loader too
 START = 3_000_000               # and a big one, which is no loader, to come to InitHeap
 LIMIT = 400_000_000
+LEANS = 16                      # so many functions of the loader called: no accident
 QUIET = 1500                    # frames without a word from the CD drive: the loader waits for a button, or for good
 BIG = 0x38000                   # a program of this size is the game, no loader and no film player (the smallest one seen has 242 KiB)
 BACK, EXEC_BACK = 0x200, 0x204  # where a call from the model returns to
@@ -64,7 +65,8 @@ class Console(psx_unpack.Machine):
         self.heap = self.seed = 0
         self.handles, self.depth, self.chain, self.saved = {}, 0, False, []
         self.heard = 0              # the last frame with a word from the CD drive
-        self.own = struct.unpack_from('<I', exe, 0x18)[0] & RAM - 1      # where the loader itself is
+        self.own, self.size = struct.unpack_from('<2I', exe, 0x18)       # where the loader itself is
+        self.own &= RAM - 1
         self.found, self.entered = [], None         # (where it is on the disc, program) of each with a CD library; registers of the last
         for table, at, count in ((0xa0, 0x200 + 0x600, 0xc0), (0xb0, 0xb00, 0x60), (0xc0, 0xe00, 0x20)):
             for i in range(count):
@@ -97,8 +99,9 @@ class Console(psx_unpack.Machine):
         before = len(self.stages)
         super().enter(pc, size)
         if len(self.stages) > before:
-            inside = self.image(self.stages.pop())
-            if inside and cd_words(inside):
+            stage = self.stages.pop()
+            inside = self.image(stage)
+            if inside and not self.leans(inside, stage[3]) and cd_words(self.new(inside, stage[3])):
                 found = self.read_from(pc), inside
                 if any(found[0] == old[0] and (found[0] or inside[2048:len(old[1])] == old[1][2048:]) for old in self.found): raise Stop('again')
                 self.found.append(found)
@@ -127,6 +130,32 @@ class Console(psx_unpack.Machine):
         struct.pack_into('<I', head, 0x10, lo - 2048)
         struct.pack_into('<2I', head, 0x18, lo - 2048, size + 2048)
         return bytes(head) + struct.pack('<6I', *start).ljust(2048, b'\0') + inside[2048:]
+
+    def new(self, inside, before):
+        """The program without what is still the loader's. A part that lies right behind the loader takes the pages with the
+        loader's variables along, and with them the tables of a CD library that is the loader's (Dexter's Laboratory)."""
+        lo = struct.unpack_from('<I', inside, 0x18)[0] & RAM - 1
+        new = bytearray(inside)
+        for p in range(max(lo, self.own), min(lo + len(inside) - 2048, self.own + self.size), 4):
+            at = 2048 + p - lo
+            if new[at:at + 4] == before[p:p + 4]: new[at:at + 4] = bytes(4)
+        return bytes(new)
+
+    def leans(self, inside, before):
+        """Does the program call functions of the loader? Then the loader is the boot program for good, with the CD library, and this
+        is a part of the game that it has decoded (Silent Hill): no program that could run without it."""
+        lo = struct.unpack_from('<I', inside, 0x18)[0] & RAM - 1
+        code = struct.unpack('<%dI' % (len(inside) // 4 - 512), inside[2048:len(inside) & ~3])
+        called = {(w & 0x3ffffff) << 2 for w in set(code) if w >> 26 == 3}
+        def begins(at):             # after the end of another one: data may look like calls too (Sydney 2000)
+            at -= 8
+            for k in range(4):
+                if self.mem[at:at + 4] == b'\x08\0\xe0\x03': return True
+                if any(self.mem[at + 4:at + 8]): return False
+                at -= 4
+            return False
+        return sum(self.own + 16 < at < min(lo, self.own + self.size) and self.mem[at:at + 8] == before[at:at + 8] and
+                   begins(at) for at in called) >= LEANS
 
     def trim(self, heap, size):
         """The program just entered has cleared its variables and gives this memory to its heap: whatever its loader left there

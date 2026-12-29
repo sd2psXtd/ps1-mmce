@@ -416,8 +416,13 @@ def raw_programs(f, h, found, files, started):
         first, end = max(at, lba - PART_SECTORS), min(at + (n + 2047) // 2048, lba + PART_SECTORS)
         p = psx_raw.part(read_program(f, h, first, (end - first) * 2048), (lba - first) * 2048 + offset)
         if p:
-            known.append((first + p[0] // 2048, p[1] - p[0]))
-            raw.append((*known[-1], p[2], 0))
+            at, end, to = first * 2048 + p[0], first * 2048 + p[1], p[2]
+            # The library's last table may lie just behind what the calls lead to: one program, not two (Jedi Power Battles).
+            for q in [q for q in raw if q[2] - q[0] * 2048 == to - at and q[0] * 2048 <= end and at <= q[0] * 2048 + q[1]]:
+                raw.remove(q)
+                at, end, to = min(at, q[0] * 2048), max(end, q[0] * 2048 + q[1]), min(to, q[2])
+            known.append((at // 2048, end - at))
+            raw.append((at // 2048, end - at, to, 0))
     raw = sorted(raw)[:MAX_RAW]
     return (struct.pack('<I', len(raw)) + b''.join(struct.pack('<IIII', *p) for p in raw)).ljust(2048, b'\0')
 

@@ -25,7 +25,10 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
   plain files (`tools/psx_raw.py`), and what a boot program that is only a loader
   reads and starts. `tools/psx_boot.py` finds that by running the boot program on
   a model of the console; a program that comes packed goes to `UEXE`. A program that
-  only waits in a loop is recognised and left at once.
+  only waits in a loop is recognised and left at once. A part of the game that lies
+  right behind the boot program and uses its CD library is not taken for a program
+  of its own (Dexter's Laboratory, Test Drive Le Mans), and neither is a part that
+  calls many functions of the boot program (Silent Hill).
 - Disc images: `mmce_disc.py pack` warns if the disc looks like one with LibCrypt
   and has no `.sbi` or `.lsd` file beside it.
 - Fixed: `mmce_disc.py pack` refused CUE sheets that name a file with "..", as in
