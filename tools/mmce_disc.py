@@ -8,14 +8,16 @@
   mmce_disc.py put GAME.mmcd TAG FILE         add or replace a blob (append + A/B directory)
   mmce_disc.py get GAME.mmcd TAG FILE
   mmce_disc.py compact GAME.mmcd [-o OUT]       drop the space of replaced blobs
-  mmce_disc.py programs GAME.mmcd             find the programs on the disc again (blobs PEXE, UEXE, REXE; pack does it too)
+  mmce_disc.py programs GAME.mmcd             find the programs on the disc again (blobs PEXE, UEXE, EEXE, REXE; pack does it too)
 
 The CUE subset and the LBA mapping (LBA 0 is MSF 00:02:00, see
 doc/ps1-mmce-disc.md): PREGAP sectors are inserted right before their
 track's INDEX 01 and stored as zero bytes.
 """
 import argparse
+import array
 import hashlib
+import itertools
 import os
 import pathlib
 import re
@@ -43,6 +45,10 @@ DATA_OFFSET = 0x4000
 TRACKS_AT, SUBQ_AT, DIR_A, DIR_B = 0x200, 0xa00, 0x2000, 0x3000
 PART_SECTORS = 128                                  # looked at on both sides of such a table
 MAX_TRACKS, MAX_SUBQ, MAX_BLOBS, MAX_PROGRAMS, MAX_RAW = 99, 256, 255, 255, 127
+SHOWN_AT = 16                   # EEXE: the first sector that shows it
+MAX_ARCHIVED = 60               # programs in one file; a client has no room for more
+MAX_PACKED = 0x200000           # bytes of a packed program
+EXEC_STUB = struct.pack('<III', 0x240a00a0, 0x01400008, 0x24090043)
 MAX_LOADER = 0x32000             # bytes of a boot program that may be only a loader
 ALIGN = 4096
 TYPES = {'MODE1/2048': (1, 2048), 'MODE1/2352': (1, 2352), 'MODE2/2352': (2, 2352), 'AUDIO': (0, 2352)}
@@ -306,6 +312,44 @@ def unpacked_programs(f, h, found, started):
     return head.ljust(-(-len(head) // 2048) * 2048, b'\0') + b''.join(data)
 
 
+def packed_programs(f, h, found):
+    """{key: PS-X EXE} of the programs in the first track that lie there packed in the way that is known (psx_unpack.packed_program),
+    if one of the `found` ones may start them: it calls Exec."""
+    if not any(size and EXEC_STUB in read_program(f, h, lba, size) for lba, size in found):
+        return {}
+    end = h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+    packed, before = {}, b''
+    for lba in range(0, end if h['tracks'][0]['type'] else 0, 1024):
+        b = before + read_program(f, h, lba, min(1024, end - lba) * 2048)
+        base = lba * 2048 - len(before)
+        at = b.find(psx_unpack.PACKED)
+        while at >= 0:
+            start = max(base + at - 8, 0)
+            exe = psx_unpack.packed_program(read_program(f, h, start // 2048, min(MAX_PACKED, (end - start // 2048) * 2048))[start % 2048:])
+            if exe and psx_unpack.cd_words(exe):
+                packed[psx_boot.image_sum(exe[0x10:0x20] + exe[0x800:])] = exe
+            at = b.find(psx_unpack.PACKED, at + 1)
+        before = b[-len(psx_unpack.PACKED) + 1:]
+    return packed
+
+
+def exec_programs(f, h, handed):
+    """The blob EEXE: those programs that a loader unpacks for Exec, {key: PS-X EXE}, as an overlay of the disc."""
+    end = h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+    table, data, lba = [], [], SHOWN_AT
+    for key, exe in handed.items():
+        n = -(-len(exe) // 2048)
+        if lba + n > min(end, 0xffff) or len(table) > MAX_ARCHIVED:
+            break
+        table.append(struct.pack('<4I', 0, lba, 2048 * n, key))
+        data.append(exe.ljust(2048 * n, b'\0'))
+        lba += n
+    if not data:
+        return bytes(2048)
+    head = lambda crc: struct.pack('<4sIIIIHH', b'OVL1', 1, 2048, crc, SHOWN_AT, lba - SHOWN_AT, 0)
+    return (head(crc32(head(0))).ljust(1024, b'\0') + b''.join(table)).ljust(2048, b'\0') + b''.join(data)
+
+
 def list_files(f, h):
     """{path: (LBA, bytes)} of the files in the ISO 9660 directories of the first track, as in A\\B.C, no version."""
     files, seen = {}, set()
@@ -356,6 +400,29 @@ def restarted_program(f, h, found, files):
     return [p for p in found if p[0] == lba][:1] if name and struct.pack('<III', 0x240a00a0, 0x01400008, 0x24090051) in exe else []
 
 
+def model(f, h, files, exe, instead=None):
+    """The console with this disc in the drive and `exe` in memory; None: it is no program. instead: (A, B): the directory has file B
+    under the name A."""
+    ssize, end = h['sector_size'], h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
+
+    was, now = (b''.join(struct.pack('<I', v) + struct.pack('>I', v) for v in files[name]) for name in instead or (min(files),) * 2)
+    if instead:
+        files = {**files, instead[0]: files[instead[1]]}
+
+    def sector(lba):
+        if not 0 <= lba < end:
+            return None
+        f.seek(h['data_offset'] + lba * ssize)
+        raw = f.read(ssize)
+        if instead:
+            raw = raw.replace(was, now)
+        return raw if ssize == 2352 else bytes(15) + b'\1' + raw + bytes(288)
+    try:
+        return psx_boot.Console(exe, sector, [t['lba1'] for t in h['tracks']], h['sector_count'], files=files)
+    except ValueError:
+        return None
+
+
 def started_programs(f, h, found, files):
     """What the boot program starts if it is only a loader (psx_boot.py): [(LBA, bytes, address, entry)] of programs that
     are on the disc as they are in memory, and the last one, unpacked, or None."""
@@ -365,18 +432,8 @@ def started_programs(f, h, found, files):
     exe = read_program(f, h, *boot)
     if any(size and read_program(f, h, lba, min(size, 4096)) != exe[:4096] for lba, size in found):
         return [], None                     # other programs on the disc: it starts those
-    ssize, end = h['sector_size'], h['tracks'][1]['lba0'] if len(h['tracks']) > 1 else h['sector_count']
-
-    def sector(lba):
-        if not 0 <= lba < end:
-            return None
-        f.seek(h['data_offset'] + lba * ssize)
-        raw = f.read(ssize)
-        return raw if ssize == 2352 else bytes(15) + b'\1' + raw + bytes(288)
-    try:
-        console = psx_boot.Console(psx_unpack.unpack(exe) or exe, sector, [t['lba1'] for t in h['tracks']], h['sector_count'],
-                                   files=files)
-    except ValueError:
+    console = model(f, h, files, psx_unpack.unpack(exe) or exe)
+    if not console:
         return [], None
     console.run()
     main = console.main()
@@ -387,6 +444,106 @@ def started_programs(f, h, found, files):
         return [(lba, sizes[lba] if size - 2048 < sizes.get(lba, 0) < size + 2048 else size, to, entry)
                 for lba, size, to, entry in (raw for raw, _ in console.found if raw)], None
     return [], main[1]
+
+
+def handed_programs(f, h, found, files):
+    """{key: PS-X EXE} of the programs that the boot program unpacks and starts with Exec (psx_boot.py), if no other program on
+    the disc has a CD library as it lies there (UEFA Challenge: they look like some, and are packed): it starts those."""
+    boot = files.get(boot_path(f, files))
+    if not boot or not any(p[0] == boot[0] and p[1] for p in found):
+        return {}
+    exe = read_program(f, h, *boot)
+    main = psx_unpack.unpack(exe) or exe
+    if EXEC_STUB not in main:
+        return {}
+    if any(size and read_program(f, h, lba, min(size, 4096)) != exe[:4096] and psx_unpack.cd_words(read_program(f, h, lba, size)) for lba, size in found):
+        return {}
+    exe = main
+    console = model(f, h, files, exe)
+    if not console:
+        return {}
+    handed = {**model(f, h, files, exe).played(), **console.programs()}
+    if console.cut_off:                     # the menu may choose the next one only after a while (Spider), and one that gets too long
+        handed.update(model(f, h, files, exe).programs(psx_boot.RUNS[1]))      # may not come back at all (SmackDown! 2)
+    # What it starts only later in the game: it finds another file of this kind that it names, where it looks for the first one.
+    def file_at(lba):
+        return next((name for name, (at, size) in files.items() if at <= lba < at + (size + 2047) // 2048), None)
+    read = [(file_at(lba or 0), steps, key) for _, lba, steps, key in console.execs]
+    number, (first, steps, _) = next(((i, r) for i, r in enumerate(read, 1) if r[0]), (0, (None, 0, 0)))
+    text = exe.upper()
+    archive = len({key for name, _, key in read if name == first}) > 1           # all of them are in that file
+    for name in sorted(files) if first and handed and not archive else []:
+        base = name.split('\\')[-1]
+        if files[name] != boot and name not in [r[0] for r in read] and base.split('.')[-1] == first.split('.')[-1] and base.encode('latin-1') in text:
+            handed.update(model(f, h, files, exe, (first, name)).programs(stop=number, limit=2 * steps + psx_boot.FIRST // 10))
+    if archive:
+        handed.update(archived_programs(f, h, files, exe, console, first, handed))
+    return handed
+
+
+def archived_programs(f, h, files, exe, console, name, handed):
+    """The other programs in the file `name`, out of which the loader has taken two at least (Spider: one for each level). Whatever
+    begins like those is put into its table in memory in place of the first of them, for the loader to unpack it. If the table is not
+    found, the drive reads the other sectors, if that is proven to work for a longer program than the first one too (SmackDown! 2)."""
+    base, size = files[name]
+    end = base + size // 2048
+    known = {first: (key, last) for first, last, _, key in console.execs if key in handed and base <= (first or 0) < end}
+    if len(known) < 2:
+        return {}
+    head = {lba: read_program(f, h, lba, 36) for lba in range(base, end)}
+    one = head[min(known)]
+    same = [i for i in range(0, 36, 4) if len({head[lba][i:i + 4] for lba in known}) == 1]
+    if len([i for i in same if any(one[i:i + 4])]) < 2:
+        return {}
+    others = [lba for lba in head if all(head[lba][i:i + 4] == one[i:i + 4] for i in same)]
+    number, (first, last, steps, _) = next((i, x) for i, x in enumerate(console.execs, 1) if x[0] in known)
+    if len(others) > MAX_ARCHIVED:
+        return {}
+    ways = [*itertools.islice(table_rows(console.mem, others, base), 3)]
+    if any(known[lba][1] - lba > last - first for lba in known):
+        ways.append(None)
+    for way in ways:
+        more = {}
+        for lba in sorted(others, key=lambda lba: lba not in known):
+            if lba == first:
+                continue
+            other = model(f, h, files, exe)
+            if way:
+                row, new = (way[0] + others.index(x) * way[1] for x in (first, lba))
+                other.swap = row, *(bytes(console.mem[at:at + abs(way[1])]) for at in (row, new))
+            else:
+                other.exchange(first, last, lba, min([x for x in others if x > lba], default=end))
+            found = other.programs(stop=number, limit=2 * steps + psx_boot.FIRST // 10)
+            if lba in known and known[lba][0] not in found:
+                break                       # that does not work here
+            more.update(found)
+        else:
+            return more
+    return {}
+
+
+def table_rows(mem, places, base):
+    """[(address, bytes from one row to the next)] of tables that have these places on the disc one after the other, or the other way
+    round: as the time, or as sectors or bytes from the start of the disc, of the file (sector `base`) or of the first place."""
+    if len(places) < 3:
+        return
+    times = [bytes(psx_boot.bcd(n) for n in ((p + 150) // 4500, (p + 150) // 75 % 60, (p + 150) % 75)) for p in places]
+    at = mem.find(times[0])
+    while at >= 0:
+        for step in range(-32, 36, 4):
+            if at + step * len(times) >= 0 and all(mem.startswith(t, at + i * step) for i, t in enumerate(times)):
+                yield at, step
+        at = mem.find(times[0], at + 1)
+    words = array.array('I', bytes(mem[:psx_unpack.RAM]))
+    for step in range(1, 9):
+        apart = array.array('q', map(int.__sub__, words[step:], words))
+        for way, unit in (1, 1), (1, 2048), (-1, 1), (-1, 2048):
+            steps, at = [(b - a) * unit * way for a, b in list(zip(places, places[1:]))[::way]], -1
+            for _ in range(apart.count(steps[0])):
+                at = apart.index(steps[0], at + 1)
+                zero = at if way == 1 else at + step * len(steps)
+                if list(apart[at:at + step * len(steps):step]) == steps and words[zero] in (places[0] * unit, (places[0] - base) * unit, 0):
+                    yield 4 * zero, 4 * step * way
 
 
 def raw_programs(f, h, found, files, started):
@@ -436,13 +593,19 @@ def put_programs(f):
     listed = found + restarted_program(f, h, found, files)
     data = struct.pack('<I', len(listed)) + b''.join(struct.pack('<II', *p) for p in listed)
     started, program = started_programs(f, h, found, files)
+    handed = packed_programs(f, h, found) or handed_programs(f, h, found, files)
+    if len(handed) > 1:
+        started, program = [], None         # the loader has more than one, and gets them all
+    elif started or program:
+        handed = {}
     unpacked = unpacked_programs(f, h, found, {files[boot_path(f, files)][0]: program} if program else {})
+    shown = exec_programs(f, h, handed)
     inside = {lba: size for lba, _, size, _ in
               struct.iter_unpack('<IIII', unpacked[4:4 + 16 * struct.unpack_from('<I', unpacked)[0]])}
     raw = raw_programs(f, h, found, files, started)
-    for tag, b, some in ('PEXE', data, True), ('UEXE', unpacked, inside), ('REXE', raw, any(raw[:4])):
+    for tag, b, some in ('PEXE', data, True), ('UEXE', unpacked, inside), ('EEXE', shown, any(shown)), ('REXE', raw, any(raw[:4])):
         old = get_blob(f, tag)
-        if old != b and (some or old is not None):    # no UEXE and no REXE in most images
+        if old != b and (some or old is not None):    # most images have the first one only
             put_blob(f, tag, b)
     return [(lba, size, inside.get(lba, 0)) for lba, size in found]
 

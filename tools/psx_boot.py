@@ -23,10 +23,22 @@ START = 3_000_000               # and a big one, which is no loader, to come to 
 LIMIT = 400_000_000
 LEANS = 16                      # so many functions of the loader called: no accident
 QUIET = 1500                    # frames without a word from the CD drive: the loader waits for a button, or for good
+FIRST = 200_000_000             # instructions until the loader hands a program to Exec
+RUNS = 200_000_000, 600_000_000 # and those that program gets to come to its end by itself
+PLAYED = 400_000_000             # and with a controller, until something new is started
+BUTTONS = 0x4000, 0x0008, 0x4000, 0x4000, 0x0040, 0x4000    # what is pressed there, one after the other: cross, start, ..., down
+AGAIN = 3                       # so often a loader may start what is known: it does nothing else
 BIG = 0x38000                   # a program of this size is the game, no loader and no film player (the smallest one seen has 242 KiB)
 BACK, EXEC_BACK = 0x200, 0x204  # where a call from the model returns to
 GPU_READY = 0x1c002000
 DATA = 0x10000                  # this much above the stack is data
+
+
+def image_sum(data):
+    """pv2_image_sum (patcher_v2, payload/starter.h): by it the client knows the program when it is started."""
+    s = 0
+    for w, in struct.iter_unpack('<I', data): s = ((s << 5 | s >> 27) + w) & M
+    return s
 
 
 class Leave(Exception):
@@ -44,6 +56,7 @@ class Console(psx_unpack.Machine):
         self.sector, self.tracks, self.leadout, self.region, self.files = sector, tracks, leadout, region, files or {}
         self.io = {}
         self.istat = self.imask = self.dicr = self.frame = 0
+        self.zero = 0               # the line at which counter 1 was 0
         self.due = self.vblank = FRAME
         self.until = self.limit = 0
         self.cop2 = [0] * 64
@@ -56,23 +69,35 @@ class Console(psx_unpack.Machine):
         self.buffer = self.fifo_from = None
         self.stat = 2
         self.reads = {}             # RAM address of a block of sector data: (LBA, its first byte in the sector, bytes)
+        # a controller in port 1, if it is plugged in: all that a transfer has got so far, the byte that came last, when the next interrupt comes
+        self.plugged, self.sent, self.received, self.acknowledge = False, None, None, None
+        self.pad_buffer = None      # (address, bytes) for the BIOS to put it, or (address, 0) for the oldest library
         # the BIOS
         self.hook = 0
         self.chains = [[], [], [], []]
         self.events, self.threads, self.now = [], [None] * 8, 0
         self.ack = [1, 1, 1, 1]     # timers 0-2, VBlank
         self.pads, self.pad_ack = 0, 1
-        self.heap = self.seed = 0
+        self.heap, self.seed = [], 0        # [address, bytes, free] of each block, one behind the other
         self.handles, self.depth, self.chain, self.saved = {}, 0, False, []
         self.heard = 0              # the last frame with a word from the CD drive
         self.own, self.size = struct.unpack_from('<2I', exe, 0x18)       # where the loader itself is
         self.own &= RAM - 1
+        self.handed = None          # programs given to the BIOS's Exec, if someone wants to know: {key: PS-X EXE}
+        self.first, self.last = None, None          # the sectors read one after the other until now
+        self.execs = []             # what these were, the instructions so far and the key, at each Exec
+        self.taken = None           # the last sector that a program has read out of the drive's buffer
+        self.swap = None            # (address, bytes, others): these are put there as soon as there are the first ones
+        self.rest = None            # (sector, bytes): these are put behind it in memory, as if the program had read on
         self.found, self.entered = [], None         # (where it is on the disc, program) of each with a CD library; registers of the last
         for table, at, count in ((0xa0, 0x200 + 0x600, 0xc0), (0xb0, 0xb00, 0x60), (0xc0, 0xe00, 0x20)):
             for i in range(count):
                 stub = 0x1000 + (table - 0xa0) * 0x100 + 16 * i
                 struct.pack_into('<4I', self.mem, stub, 0x240a0000 | table, 0x01400008, 0x24090000 | i, 0)
                 struct.pack_into('<I', self.mem, at + 4 * i, stub)
+        # C(06h), the exception handler: Sony's libraries take an address out of two of its instructions, and put code of their own there
+        struct.pack_into('<I', self.mem, 0xe00 + 4 * 6, 0x4000)
+        struct.pack_into('<2I', self.mem, 0x4070, 0x3c1a0000, 0x275a4800)      # lui k0,0; addiu k0,k0,0x4800
 
     # ---- instructions the unpackers do not have ----
     def operation(self, w, pc):
@@ -95,7 +120,7 @@ class Console(psx_unpack.Machine):
 
     def enter(self, pc, size):
         """Is a program with a CD library of its own started? Then see for a while whether it is a loader too."""
-        if self.depth: return
+        if self.depth or self.handed is not None: return
         before = len(self.stages)
         super().enter(pc, size)
         if len(self.stages) > before:
@@ -216,12 +241,21 @@ class Console(psx_unpack.Machine):
         if p == 0x1f801814: return GPU_READY | (self.frame & 1) << 31
         if p in (0x1f801810, 0x1f801820, 0x1f801824): return 0
         if p in (0x1f801100, 0x1f801110, 0x1f801120):
-            ran = FRAME - max(self.vblank - self.steps, 0)
-            return ran * 263 // FRAME if p == 0x1f801110 else self.steps * 2 & 0xffff
+            if p != 0x1f801110: return self.steps * 2 & 0xffff
+            if self.io.get(0x1f801114, 0) & 7 in (3, 5): return self.line() % 263       # begins again at each VBlank
+            return self.line() - self.zero & 0xffff
+        if p == 0x1f801040 and self.plugged:
+            v, self.received = self.received, None
+            return 0xffffff00 | (0xff if v is None else v)
+        if p == 0x1f801044 and self.plugged: return 5 | (self.received is not None) << 1
         if p == 0x1f801040: return 0xffffffff
         if p == 0x1f801044: return 7
         if p == 0x1f801dac: return self.io.get(p, 0) & 0xffff | (self.io.get(0x1f801da8, 0) >> 16 & 0x3f) << 16
         return self.io.get(p, 0)
+
+    def line(self):
+        """Lines since the start. Counter 1 counts them over many pictures (Porsche Challenge waits for 450 with VSync(1))."""
+        return self.frame * 263 + (FRAME - max(self.vblank - self.steps, 0)) * 263 // FRAME
 
     def set_register(self, p, v, mask):
         if p == 0x1f801070: self.istat &= v | ~mask
@@ -230,8 +264,12 @@ class Console(psx_unpack.Machine):
             self.until = 0
         elif p == 0x1f8010f4:
             self.dicr = (self.dicr & ~mask | v) & 0xffffff | self.dicr & 0x7f000000 & ~v
+        elif p == 0x1f801040 and self.plugged: self.serial(v & 0xff)
         else:
+            if p == 0x1f801110: self.zero = self.line() - (v & 0xffff)
+            if p == 0x1f801114: self.zero = self.line()
             self.io[p] = self.io.get(p, 0) & ~mask | v
+            if p == 0x1f801048 and not self.io[p] & 0x20000: self.sent = None      # not selected
             if 0x1f801080 <= p < 0x1f8010f0 and p & 15 == 8 and v & 0x01000000:
                 self.dma(p >> 4 & 7, v)
                 self.io[p] &= ~0x11000000
@@ -245,9 +283,10 @@ class Console(psx_unpack.Machine):
             self.fifo = self.fifo[4 * words:]
             if self.fifo_from and data:
                 self.reads[to] = self.fifo_from[0], self.fifo_from[1], len(data)
-                self.fifo_from = self.fifo_from[0], self.fifo_from[1] + len(data)
+                self.taken, at = self.fifo_from = self.fifo_from[0], self.fifo_from[1] + len(data)
+                if self.rest and self.taken == self.rest[0] and at >= 2072: data += self.rest[1]
             self.put(to, data)
-        elif channel == 1:
+        elif channel == 1 or channel == 2 and not control & 1:      # films and what is on the screen are black
             self.put(to, bytes(min(4 * words, RAM - to)))
         elif channel == 6:
             for i in range(min(words, to // 4 + 1)):
@@ -257,7 +296,8 @@ class Console(psx_unpack.Machine):
             if self.dicr & 0x800000: self.interrupts(8)
 
     def put(self, to, data):
-        self.mem[to:to + len(data)] = data[:RAM - to]
+        data = data[:RAM - to]
+        self.mem[to:to + len(data)] = data
         for page in range(to >> 10, (to + len(data) - 1 >> 10) + 1 if data else 0):
             for b in self.pages.pop(page, ()):
                 self.blocks.pop(b, None)
@@ -267,6 +307,22 @@ class Console(psx_unpack.Machine):
         self.until = 0
 
     # ---- the CD drive ----
+    def buttons(self):
+        """Of the controller now, 0: pressed. For 20 frames of 90."""
+        return 0xffff ^ (BUTTONS[self.frame // 90 % len(BUTTONS)] if self.frame % 90 < 20 else 0)
+
+    def serial(self, v):
+        """A byte to the port that is selected: a digital controller in the first one answers."""
+        self.received = 0xff
+        control = self.io.get(0x1f801048, 0) >> 16
+        if control & 0x2002 != 2: return
+        n = 0 if self.sent is None else self.sent
+        self.sent = 99                                  # nobody answers any more
+        if v != (1, 0x42)[n] if n < 2 else n > 4: return
+        self.received = (0xff, 0x41, 0x5a, self.buttons() & 0xff, self.buttons() >> 8)[n]
+        if n < 4: self.sent, self.acknowledge = n + 1, self.steps + 300
+        self.plan()
+
     def cd_load(self, p):
         p &= 3
         if p == 0:
@@ -295,6 +351,8 @@ class Console(psx_unpack.Machine):
         elif p == 3 and self.index == 1:
             self.flag &= ~v & 7
             if v & 0x40: self.params = []
+            # A sector that is late does not take the place of the last one before the program has fetched that (The Mission).
+            if self.reading is not None: self.reading = max(self.reading, self.steps + SECTOR // 2)
             self.plan()
 
     def reply(self, after, kind, data):
@@ -343,6 +401,7 @@ class Console(psx_unpack.Machine):
         if not self.flag:
             if self.queue: self.due = min(self.due, max(self.queue[0][0], self.steps + 200))
             elif self.reading is not None: self.due = min(self.due, max(self.reading, self.steps + 200))
+        if self.acknowledge: self.due = min(self.due, self.acknowledge)
         self.until = 0
 
     def say(self, kind, data):
@@ -350,11 +409,39 @@ class Console(psx_unpack.Machine):
         self.flag, self.answer = kind, bytes(data)
         if self.enable & kind: self.interrupts(4)
 
+    def came(self, lba):
+        if self.first is None or not self.first <= lba <= self.last + 1: self.first = lba
+        self.last = lba
+
+    def put_swap(self):
+        if self.swap and self.mem.startswith(self.swap[1], self.swap[0]):
+            self.mem[self.swap[0]:self.swap[0] + len(self.swap[2])] = self.swap[2]
+            self.swap = None
+
+    def exchange(self, first, last, other, end):
+        """The drive reads the sectors from `other` on in place of these. What is more of them, up to `end`, comes with the last one."""
+        sector, there = self.sector, other + last + 1 - first
+        def exchanged(lba):
+            raw = sector(lba)
+            return raw[:16] + sector(lba - first + other)[16:] if first <= lba <= last else raw
+        self.sector = exchanged
+        self.rest = last, b''.join(sector(lba)[24:2072] for lba in range(there, end))
+
     def tick(self):
+        if self.acknowledge and self.steps >= self.acknowledge:
+            self.acknowledge = None
+            self.interrupts(0x80)
         if self.steps >= self.vblank:
             self.vblank = self.steps + FRAME
             self.frame += 1
             if self.frame - self.heard > QUIET: raise Stop('waits')
+            self.put_swap()
+            if self.plugged and self.pads and self.pad_buffer:
+                at, size = self.pad_buffer
+                b = self.buttons()
+                if not size: self.store(at, 4, 0xffff0000 | b >> 8 | (b & 0xff) << 8)
+                else:
+                    for i, v in enumerate((0, 0x41, b & 0xff, b >> 8)[:size]): self.store(at + i, 1, v)
             self.interrupts(1)
         if not self.flag:
             if self.queue:
@@ -370,6 +457,7 @@ class Console(psx_unpack.Machine):
                     sound = raw[15] == 2 and raw[18] & 0x44 == 0x44
                     if not (sound and self.mode & 0x40) and not (self.mode & 8 and sound and tuple(raw[16:18]) != self.filter):
                         self.buffer = self.at - 1, raw
+                        self.came(self.at - 1)
                         self.say(1, [self.stat])
         self.plan()
 
@@ -524,23 +612,41 @@ class Console(psx_unpack.Machine):
             r[:] = keep
             return 0
         if name == 'InitHeap':
-            self.heap = a[0] + 3 & ~3
+            self.heap = [[a[0] + 3 & ~3, a[1] & ~3, True]]
             if self.entered:
                 self.trim(a[0], a[1])
                 if len(self.found[-1][1]) > BIG: raise Stop('program found')
             return 0
         if name in ('malloc', 'calloc'):
             n = a[0] * a[1] if name == 'calloc' else a[0]
-            at, self.heap = self.heap + 4, self.heap + 8 + n & ~3
+            need = (n + 3 & ~3) + 4
+            i = next((i for i, (_, size, free) in enumerate(self.heap) if free and size >= need), None)
+            if i is None: return 0
+            at, size, _ = self.heap[i]
+            self.heap[i:i + 1] = [[at, need, False]] + ([[at + need, size - need, True]] if size > need else [])
+            store(at, 4, need - 4)                  # its size stands in front of it (The Mission looks there)
             if name == 'calloc':
-                for i in range(n): store(at + i, 1, 0)
-            return at
+                for i in range(n): store(at + 4 + i, 1, 0)
+            return at + 4
+        if name == 'free':                          # used again: a program may count on where the next one comes (Asterix & Obelix)
+            for i, block in enumerate(self.heap):
+                if block[0] + 4 == a[0]:
+                    block[2] = True
+                    for k in (i, i - 1):            # one with its free neighbours
+                        if 0 <= k < len(self.heap) - 1 and self.heap[k][2] and self.heap[k + 1][2]:
+                            self.heap[k][1] += self.heap.pop(k + 1)[1]
+                    break
+            return 0
         if name == 'GetConf':
             for q, v in zip(a, (16, 4, 0x801fff00)): store(q, 4, v)
             return 0
         if name == 'GetGPUStatus': return self.register(0x1f801814)
         if name == 'Exec':
             pc, gp, _, _, _, _, bss, size, sp, more = (load(a[0] + 4 * i, 4) for i in range(10))
+            if self.handed is not None:
+                known = self.hand(a[0])
+                if len(self.execs) == self.stop: raise Stop('as far as that')
+                if known: return 0
             self.saved.append(list(r))
             for i in range(size if size < RAM else 0): store(bss + i, 1, 0)
             if sp: r[29] = r[30] = sp + more & M
@@ -615,11 +721,12 @@ class Console(psx_unpack.Machine):
         if name == 'InitPad':
             for at, n in (a[0], a[1]), (a[2], a[3]):
                 for i in range(min(n, 34)): store(at + i, 1, 0xff)
+            self.pad_buffer = a[0], a[1]
             return 1
         if name == 'StartPad':
             self.pads, self.imask = 1, self.imask | 1
             return 1
-        if name == 'OutdatedPadInitAndStart': store(a[1], 4, M); self.pads, self.imask = 1, self.imask | 1; return 2
+        if name == 'OutdatedPadInitAndStart': store(a[1], 4, M); self.pad_buffer = a[1], 0; self.pads, self.imask = 1, self.imask | 1; return 2
         if name == 'GetB0Table': return 0x80000b00
         if name == 'GetC0Table': return 0x80000e00
         if name == 'card':              # no card: the answer is an event
@@ -665,6 +772,8 @@ class Console(psx_unpack.Machine):
         if f == 2:
             at, n = h[2], min(a[2], max(h[1] - h[2], 0))
             data = self.data(h[0] + at // 2048, at % 2048 + n)[at % 2048:]
+            self.came(h[0] + at // 2048)
+            self.last = self.taken = h[0] + max(at + n - 1, at) // 2048
             to = a[1] & RAM - 1
             if not at % 2048:
                 for i in range(0, n, 2048): self.reads[to + i] = h[0] + (at + i) // 2048, 24, min(2048, n - i)
@@ -722,11 +831,61 @@ class Console(psx_unpack.Machine):
             if back[31] & 0x1fffffff != EXEC_BACK and (
                     to < 0x10008 or not 0x0c000000 <= self.load(to - 8, 4) < 0x10000000 and self.load(to - 8, 4) & 0xfc00003f != 9):
                 return why                          # it was not called
-            self.r[:] = back
-            self.r[2], self.pc = 0, back[31]
-            self.hook, self.depth, self.chain, self.reading, self.imask = 0, 0, False, None, 0
-            self.chains = [[], [], [], []]
-            self.sr, self.limit, self.heard = 0x40000401, min(limit, self.steps + AFTER), self.frame - QUIET // 2
+            self.returned(back)
+            self.limit, self.heard = min(limit, self.steps + AFTER), self.frame - QUIET // 2
+
+    def returned(self, regs):
+        """As if the program that is running had come back to its caller, whose registers these are."""
+        self.r[:] = regs
+        self.r[2], self.pc = 0, regs[31]
+        self.hook, self.depth, self.chain, self.reading, self.imask, self.sr = 0, 0, False, None, 0, 0x40000401
+        self.chains = [[], [], [], []]
+
+    def hand(self, header):
+        """Exec of a program that is in memory now, with this header. Kept if it has a CD library. True: it has run already,
+        and comes back at once for the loader to go on."""
+        self.execs.append((self.first, self.taken, self.steps, 0))
+        first, self.first = self.first, None            # another read begins
+        head = struct.pack('<10I', *(self.load(header + 4 * i, 4) for i in range(10)))
+        pc, _, to, size = struct.unpack_from('<4I', head)
+        at = to & RAM - 1
+        if size & 2047 or to & 3 or not 0x10000 <= at < at + size <= RAM or not at <= pc & RAM - 1 < at + size: return False
+        text = bytes(self.mem[at:at + size])
+        key = image_sum(head[:16] + text)
+        self.execs[-1] = first, self.taken, self.steps, key
+        if key in self.handed:
+            self.again += 1
+            if self.again > (2 * AGAIN if self.plugged else AGAIN): raise Stop('again')
+            return not self.plugged
+        exe = (b'PS-X EXE' + bytes(8) + head).ljust(2048, b'\0') + text
+        if cd_words(exe):
+            self.handed[key] = exe
+            self.limit, self.again = self.steps + self.length, 0
+        return False
+
+    def programs(self, length=RUNS[0], stop=0, limit=FIRST):
+        """A loader that stays in memory and unpacks one program after the other, each over the last one, for the BIOS's Exec to
+        start (Jonah Lomu Rugby: menu and match): {key: PS-X EXE} of those that it starts without a button pressed. A program
+        that waits for one, or that the model cannot run any further, has come back as far as the loader can tell.
+        length: the instructions each of them gets; cut_off tells whether one wanted more.
+        stop: only up to the Exec of this number, which must come within `limit` instructions."""
+        self.handed, self.again, self.stop, self.length, self.cut_off, known = {}, 0, stop, length, False, -1
+        self.put_swap()
+        why = self.run(limit)
+        if stop: return self.handed
+        while why != 'again' and self.saved and len(self.handed) > known:
+            known = len(self.handed)
+            self.cut_off |= why.startswith('more than')
+            self.returned(self.saved.pop())
+            self.heard = self.frame
+            why = self.run(self.steps + FIRST)
+        return self.handed
+
+    def played(self):
+        """The same with a controller, as if someone pressed its buttons: the level that the menu starts (Donald Duck)."""
+        self.handed, self.again, self.stop, self.length, self.plugged = {}, 0, 0, PLAYED, True
+        self.run(PLAYED)
+        return self.handed
 
     def main(self):
         """Which of the programs found is the game: the first big one. None: there is none, or it is followed by another one that is
@@ -745,7 +904,7 @@ NAMES = {(0xa0, k): v for k, v in {
     0x17: 'strcmp', 0x18: 'strncmp', 0x19: 'strcpy', 0x1a: 'strncpy', 0x1b: 'strlen', 0x1c: 'strchr', 0x1d: 'strrchr',
     0x1e: 'strchr', 0x1f: 'strrchr', 0x24: 'strstr', 0x25: 'toupper', 0x26: 'tolower', 0x27: 'bcopy', 0x28: 'bzero',
     0x29: 'bcmp', 0x2a: 'memcpy', 0x2b: 'memset', 0x2c: 'memmove', 0x2d: 'memcmp', 0x2f: 'rand', 0x30: 'srand', 0x31: 'qsort',
-    0x33: 'malloc', 0x37: 'calloc', 0x39: 'InitHeap', 0x41: 'LoadTest', 0x42: 'Load', 0x43: 'Exec', 0x4d: 'GetGPUStatus',
+    0x33: 'malloc', 0x34: 'free', 0x37: 'calloc', 0x39: 'InitHeap', 0x41: 'LoadTest', 0x42: 'Load', 0x43: 'Exec', 0x4d: 'GetGPUStatus',
     0x51: 'LoadExec', 0x54: 'one', 0x71: 'one', 0x9d: 'GetConf', 0x3a: 'stop', 0x40: 'stop', 0xa0: 'stop', 0xa1: 'stop',
     0xab: 'card', 0xac: 'card'}.items()}
 NAMES.update({(0xb0, k): v for k, v in {

@@ -177,6 +177,7 @@ blob's space is reclaimed only by the host tool (`compact`, §4).
 | `SBI ` / `LSD ` | host tool | the original subchannel file, for exact extraction |
 | `PEXE` | host tool | every PS-X EXE program on the disc: count u32, then LBA u32 and bytes u32 (header included) of each, ascending by LBA |
 | `UEXE` | host tool | what is inside those of them that unpack themselves, only if there are any: count u32, then for each LBA u32, offset in this blob u32, bytes u32, CRC-32 of these bytes u32; at the offsets (multiples of 2048) a complete PS-X EXE each |
+| `EEXE` | host tool | programs that the boot program unpacks and starts with the BIOS call `Exec`, only if there are any: an overlay of the disc, see below |
 | `REXE` | host tool | programs on the disc without a PS-X EXE header, only if there are any: count u32, then for each LBA u32, bytes u32, load address u32, entry u32 (0: not known); 2048 bytes, ascending by LBA |
 | `SECT` | — | **virtual**, never stored: the sector data as a blob (§3.2) |
 
@@ -208,6 +209,50 @@ program, with everything the loader had put into memory, data right above its
 stack included (V.I.P.). If the loader goes
 on with another packed program, or none of a game's size (224 KiB) is entered,
 nothing is listed: a client could change only a part of the game.
+
+Some boot programs stay in memory instead. They unpack one program after the
+other and start each with the BIOS call `Exec`: menu, match, menu (SmackDown! 2,
+Jonah Lomu Rugby, Spider). These programs are on no sector as they are, and a
+client can only change them in memory, at that call. `EEXE` has them, so that it
+can prepare the changes beforehand.
+
+Where the packing is known, the host tool unpacks everything on the disc at once
+(`tools/psx_unpack.py`): the loader of several Ubi Soft games (Rayman 2, Rayman Rush, V.I.P.,
+Donald Duck) keeps each program as LZO1X pieces of up to 32 KiB, each behind its
+length and packed length (u32), ended by a length of 0: first the header of the
+PS-X EXE, then its text. The tool looks for these if a program on the disc
+contains the BIOS stub of `Exec`.
+
+Otherwise it finds them in up to three ways:
+
+* it runs the boot program on the model and lets each program return to it, and
+  runs it again with a controller on which buttons are pressed;
+* if a program came from a file of its own, every other file of that type that
+  the boot program names is put in its place;
+* if at least two came from one archive, everything in the archive that begins like
+  them is a program too. It exchanges the entries in the loader's table of places,
+  if it finds that in memory, or else the sectors that the drive delivers. Either
+  way counts only if it also gives the programs that are already known.
+
+A disc on which another PS-X EXE has a CD library as it lies there, or whose
+boot program does not call `Exec`, gets no `EEXE` in these three ways. The list may be incomplete: a
+program that starts only late in the game is not in it if none of these ways
+leads there.
+
+The blob is an overlay (`OVL1`, [SET_DISC_OVERLAY](ps1-mmce-disc.md)) with one
+run in group 0, its data from offset 2048 on. While it is set, the programs can
+be read at full speed as sectors of the disc. At offset 1024 is the list, up to 61 entries
+of 16 bytes, ended by one with 0 bytes or by the first data sector:
+
+| Offset | Field | Description |
+|---:|---|---|
+| 0 | reserved:u32 | 0 |
+| 4 | lba:u32 | where the overlay shows it: a complete PS-X EXE |
+| 8 | bytes:u32 | a multiple of 2048 |
+| 12 | key:u32 | sum over the words of the header from offset `10` to `1F` and then of the text: `sum = rotate_left(sum, 5) + word`, from 0 |
+
+The key is how a client recognises the program when `Exec` is called: `pc0`,
+`gp0`, `t_addr` and `t_size` are the first four words of the structure it gets.
 
 `REXE` lists programs that a client can change as they are read from the disc. It
 has those that the model found and those plain files that are programs by their
@@ -325,9 +370,9 @@ is no file-mode fallback.
 
 * **Host tool.** `tools/mmce_disc.py pack GAME.cue -o GAME.mmcd` reads the
   CUE, its BIN files and a `.sbi`/`.lsd` beside it, and writes the image
-  with the `GMID`, `NAME`, `CUE `, `SRCF`, `PEXE` (and `UEXE`, `REXE`, `SBI `/`LSD `) blobs. It
+  with the `GMID`, `NAME`, `CUE `, `SRCF`, `PEXE` (and `UEXE`, `EEXE`, `REXE`, `SBI `/`LSD `) blobs. It
   runs at host disk speed (a 9-track disc: pack 2.6 s, unpack 6 s); a program
-  that has to be run on the model takes up to a minute more.
+  that has to be run on the model takes up to a minute more, one that starts others with `Exec` up to five.
   * Supported CUE subset: `FILE "<name>" BINARY` (relative to the CUE's
     directory, one or more), `TRACK nn MODE1/2048`, `MODE1/2352`,
     `MODE2/2352` or `AUDIO`, `INDEX 00`, `INDEX 01` (other indices
@@ -350,7 +395,7 @@ is no file-mode fallback.
   * `put` and `get` add or extract one blob, for example
     `put GAME.mmcd XAPP data.bin`.
   * `programs` finds the programs on the disc again and stores the list
-    (`PEXE`), the unpacked ones (`UEXE`) and those without a header (`REXE`)
+    (`PEXE`), the unpacked ones (`UEXE`, `EEXE`) and those without a header (`REXE`)
     if they changed, for images made by an older version of the tool.
 * **Console clients.** Open the image with OPEN_DISC, read sectors with
   READ_SECTORS or the `SECT` view, and keep client data in blobs through

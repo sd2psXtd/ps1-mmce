@@ -17,6 +17,9 @@ S0 = 16
 LOADER, DATA = 0x80010000, 30       # the boot program; LBA of the archive it reads
 
 
+EXEC = LOADER + 0x1000              # its own BIOS stub, and what it needs
+
+
 def lbu(rt, at, rs): return 36 << 26 | rs << 21 | rt << 16 | at
 def sb(rt, at, rs): return 40 << 26 | rs << 21 | rt << 16 | at
 def andi(rt, rs, value): return 12 << 26 | rs << 21 | rt << 16 | value
@@ -60,6 +63,40 @@ def decode(at, to, size):
     """Every word at `at` is stored inverted."""
     return address(T0, at) + address(T1, to) + address(T2, to + size) + [
         lw(T3, 0, T0), addiu(T0, T0, 4), xori(T3, T3, 0xffff), sw(T3, 0, T1), addiu(T1, T1, 4), bne(T1, T2, -6), 0] + bios(0xa0, 0x44)
+
+
+def started(name, to, size, twice):
+    """The program from this file by the BIOS: open, read, decode, Exec; what it does after the last one: once more, or it waits."""
+    exec_, names = LOADER + 0x700, LOADER + 0x710
+    once = address(4, names + name * 16) + address(5, 1) + bios(0xa0, 0) + [0, addiu(4, 2, 0)] + address(5, 0x80100000) + address(6, size) + bios(0xa0, 2) + [0]
+    once += decode(0x80100000, to - 2048, size) + [0] + address(4, to - 2048 + 0x10) + address(5, 0) + [addiu(6, 0, 0), 0x0c000000 | (exec_ & 0xfffffff) >> 2, 0]
+    return once * (1 + twice)
+
+
+def taken(lba, to, size, most):
+    """The program from these sectors by the drive's registers, and the same; `most` bytes are decoded."""
+    code = read(lba, 0x80100000, -(-size // 2048)) + decode(0x80100000, to - 2048, most) + [0]
+    return code + address(4, to - 2048 + 0x10) + address(5, 0) + [addiu(6, 0, 0), 0x0c000000 | (EXEC & 0xfffffff) >> 2, 0]
+
+
+def sought(row, to, size):
+    """The program from the place in the file A.PAK that this row of the loader's table names, by the BIOS."""
+    code = address(4, EXEC + 0x10) + address(5, 1) + bios(0xa0, 0) + [0, addiu(17, 2, 0), addiu(4, 2, 0)] + address(T0, EXEC + 0x20 + 8 * row)
+    code += [lw(5, 0, T0), addiu(6, 0, 0)] + bios(0xa0, 1) + [0, addiu(4, 17, 0)] + address(5, 0x80100000) + address(6, size) + bios(0xa0, 2) + [0]
+    code += decode(0x80100000, to - 2048, size) + [0]
+    return code + address(4, to - 2048 + 0x10) + address(5, 0) + [addiu(6, 0, 0), 0x0c000000 | (EXEC & 0xfffffff) >> 2, 0]
+
+
+def handed(d):
+    """The blob EEXE of that image: [(key, program)]"""
+    with open(d / 'game.mmcd', 'rb') as f:
+        blob = md.get_blob(f, 'EEXE')
+        if blob is None or not any(blob): return []
+        magic, runs, data, crc, first, count, index = struct.unpack_from('<4sIIIIHH', blob)
+        assert (magic, runs, data, index) == (b'OVL1', 1, 2048, 0) and crc == md.crc32(blob[:12] + bytes(4) + blob[16:24])
+        assert first + count <= md.read_header(f)['sector_count'] and len(blob) == 2048 * (1 + count)
+        table = [r for r in struct.iter_unpack('<4I', blob[1024:2048]) if r[2]]
+        return [(key, blob[2048 * (1 + lba - first):][:n]) for _, lba, n, key in table]
 
 
 def disc(files, size=2352):
@@ -177,6 +214,111 @@ def main():
             assert len(game) == len(packed)
             rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, boot), 'GAME.DAT': (DATA, game)})
             assert not rexe and (uexe is not None) == alone
+        # one that hands them to the BIOS's Exec: all of them, those that it starts only after a button was pressed, too, by what
+        # they are in memory; and sectors in which nothing is
+        def inverted(exe): return words([w ^ 0xffff for w in struct.unpack('<%dI' % (len(exe) // 4), exe)])
+        one, two = (exe(to, to, real(to) + [k] * 600) for k in (1, 2))
+        code = started(0, to, len(one), True) + bios(0xa0, 0x3a) + [0]
+        boot = lambda *more: exe(LOADER, LOADER, code + [0] * (0x1c0 - len(code)) + [0x240a00a0, 0x01400008, 0x24090043, 0] +
+                                 list(struct.unpack('<8I', b''.join((b'cdrom:%s;1' % n).ljust(16, b'\0') for n in (b'A.PAK', *more, b'')[:2]))), 0x801ffff0)
+        files = {'A.PAK': (DATA, inverted(one)), 'B.PAK': (DATA + 8, inverted(two)), 'C.PAK': (DATA + 16, inverted(two)[:-4] + b'\1\0\0\0')}
+        rexe, uexe, found = blobs(d, {'BOOT.EXE': (22, boot(b'B.PAK')), **files})
+        def same(programs):                              # what they are in memory, and the name of each
+            got = handed(d)
+            return len(got) == len(programs) and all(sum_ == pb.image_sum(p[0x10:0x20] + p[2048:]) and x[0x10:] == p[0x10:] for (sum_, x), p in zip(got, programs))
+        assert not rexe and uexe is None and same((one, two))
+        # only one, and too small for a game (main)
+        rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, boot()), **files})
+        assert not rexe and uexe is None and same((one,))
+        # an archive with more than it starts by itself: by its table, forwards and backwards, and by the sectors if there is none and
+        # a longer one than the first shows that this works
+        three, four = exe(to, to, real(to) + [3] * 600), exe(to, to, real(to) + [4] * 3000)
+        def loader_of(code, table=()):
+            code = code + bios(0xa0, 0x3a) + [0]
+            assert len(code) <= (EXEC - LOADER) // 4
+            return exe(LOADER, LOADER, code + [0] * ((EXEC - LOADER) // 4 - len(code)) + [0x240a00a0, 0x01400008, 0x24090043, 0] +
+                       list(struct.unpack('<4I', b'cdrom:A.PAK;1'.ljust(16, b'\0'))) + list(table), 0x801ffff0)
+        n = len(one) // 2048
+        places = 0, n, 2 * n, 3 * n
+        archive = b''.join(inverted(x) for x in (one, two, three, four))
+        for way in 1, -1:
+            table = [v for k in places[::way] for v in (2048 * k, 7)]
+            first, second = (0, 1) if way == 1 else (3, 2)
+            rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, loader_of(sought(first, to, len(one)) + sought(second, to, len(one)), table)), 'A.PAK': (DATA, archive[:3 * len(one)] + bytes(len(four)))})
+            assert not rexe and uexe is None and same((one, two, three))
+        for second, more in (four, True), (two, False):
+            code = taken(DATA, to, len(one), len(four)) + taken(DATA + (3 * n if more else n), to, len(second), len(four))
+            blobs(d, {'BOOT.EXE': (22, loader_of(code)), 'A.PAK': (DATA, archive)})
+            assert same((one, four, two, three) if more else (one, two))
+        # the second one only when cross is pressed: from the BIOS's buffer (and it is no other *.PAK)
+        pad = LOADER + 0x780
+        code = started(0, to, len(one), False) + address(4, pad) + [addiu(5, 0, 34), addiu(6, 4, 34), addiu(7, 0, 34)] + bios(0xb0, 0x12) + [0] + bios(0xb0, 0x13) + [0]
+        code += address(T0, pad) + [lbu(T1, 3, T0), 0, andi(T1, T1, 0x40), bne(T1, 0, -4), 0] + started(1, to, len(two), False) + bios(0xa0, 0x3a) + [0]
+        assert len(code) <= 0x1c0
+        rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, boot(b'B.BIN')), 'A.PAK': files['A.PAK'], 'B.BIN': files['B.PAK']})
+        assert not rexe and uexe is None and same((one, two))
+        console = pb.Console(loader(), lambda lba: None)
+        # and what a controller says on the wire: only if it is asked, in port 1, and only while it is selected
+        def ask(control, *data):
+            got = []
+            console.set_register(0x1f801048, 0, 0xffff0000); console.set_register(0x1f801048, control << 16, 0xffff0000)
+            for v in data:
+                console.istat = 0
+                console.set_register(0x1f801040, v, 0xff)
+                assert console.register(0x1f801044) & 2
+                got.append(console.register(0x1f801040) & 0xff)
+                console.steps += 400; console.tick()
+                got.append(console.istat >> 7 & 1)
+            return got
+        console.frame = 50                              # nothing is pressed
+        assert ask(3, 1) == [0xff, 0] if not console.plugged else False
+        console.plugged = True
+        assert ask(3, 1, 0x42, 0, 0, 0, 0) == [0xff, 1, 0x41, 1, 0x5a, 1, 0xff, 1, 0xff, 0, 0xff, 0]
+        console.frame = 90 * pb.BUTTONS.index(8)
+        assert ask(3, 1, 0x42, 0, 0, 0)[6:] == [0xf7, 1, 0xff, 0]
+        assert ask(0x2003, 1) == ask(3, 0x81) == ask(0, 1) == [0xff, 0] and ask(3, 1, 0x43, 0) == [0xff, 1, 0xff, 0, 0xff, 0]
+        # root counter 1 goes on over many pictures, from what was written to it, or begins again with each if it is told to
+        console.frame, console.steps, console.vblank = 0, 0, pb.FRAME
+        console.set_register(0x1f801114, 0, 0xffff)
+        console.frame = 2
+        assert console.register(0x1f801110) == 526
+        console.set_register(0x1f801110, 5, 0xffff)
+        assert console.register(0x1f801110) == 5
+        console.set_register(0x1f801114, 3, 0xffff)
+        console.frame = 3
+        assert console.register(0x1f801110) == 0
+        # what is read from the screen is black, and only that
+        console.put(0x80000, b'\x11' * 32)
+        console.set_register(0x1f8010a0, 0x80080008, pb.M); console.set_register(0x1f8010a4, 0x20002, pb.M)
+        console.set_register(0x1f8010a8, 0x01000201, pb.M)
+        assert console.mem[0x80000:0x80020] == b'\x11' * 32
+        console.set_register(0x1f8010a8, 0x01000200, pb.M)
+        assert console.mem[0x80000:0x80020] == b'\x11' * 8 + bytes(16) + b'\x11' * 8
+        # the BIOS's memory: the size in front of a block, what is free is used again, and with its neighbours; none is left
+        def bios_call(f, *a):
+            console.r[4:4 + len(a)] = a
+            return console.function(0xa0, f, console.r[4:8])
+        heap = 0x80100000
+        assert bios_call(0x33, 16) == 0                 # no InitHeap yet
+        bios_call(0x39, heap, 0x100)
+        blocks = [bios_call(0x33, n) for n in (0x1d, 0x20, 0x20)]
+        assert blocks == [heap + 4, heap + 0x28, heap + 0x4c] and console.load(heap, 4) == 0x20
+        assert bios_call(0x33, 0x100) == 0
+        bios_call(0x34, blocks[0]); bios_call(0x34, blocks[1])
+        assert bios_call(0x33, 0x44) == heap + 4 and bios_call(0x33, 0x90) == heap + 0x70 and bios_call(0x33, 1) == 0
+        bios_call(0x34, 0)
+        # a sector that is late does not come before the program has fetched the last one
+        drive = pb.Console(loader(), lambda lba: bytes(15) + b'\2' + bytes(8) + bytes([lba]) * 2328)
+        drive.reading, drive.steps = 10, 10
+        drive.tick()
+        drive.steps = 10 + 2 * pb.SECTOR
+        drive.cd_store(0, 1); drive.cd_store(3, 7); drive.cd_store(0, 0)
+        drive.tick()
+        drive.cd_store(3, 0x80)
+        assert drive.fifo_from[0] == 0 and drive.flag == 0
+        drive.steps += pb.SECTOR // 2
+        drive.tick()
+        assert drive.buffer[0] == 1 and drive.flag == 1
         # a loader that never finds what it wants
         rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, loader()), 'GAME.DAT': (DATA, packed)})
         assert not rexe and uexe is None

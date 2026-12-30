@@ -42,6 +42,12 @@ def s32(v):
     return v - 0x100000000 if v & 0x80000000 else v
 
 
+def condition(w, s, t):
+    """The branch w is taken if this is true; s, t: its registers."""
+    return {4: '%s==%s' % (s, t), 5: '%s!=%s' % (s, t), 6: 's32(%s)<=0' % s, 7: 's32(%s)>0' % s,
+            1: ('not %s&0x80000000' if w >> 16 & 1 else '%s&0x80000000') % s}[w >> 26]
+
+
 class Machine:
     def __init__(self, exe):
         if exe[:8] != b'PS-X EXE' or len(exe) < 0x800:
@@ -190,10 +196,19 @@ class Machine:
                 text.append('t=' + S)
                 if fn == 9 and w >> 11 & 31: text.append('r[%d]=%d' % (w >> 11 & 31, after))
             else:
-                test = {4: '%s==%s' % (S, T), 5: '%s!=%s' % (S, T), 6: 's32(%s)<=0' % S, 7: 's32(%s)>0' % S,
-                        1: ('not %s&0x80000000' if rt & 1 else '%s&0x80000000') % S}[op]
+                test = condition(w, S, T)
                 text.append('t=%d if %s else %d' % (near, test, after))
                 if op == 1 and rt & 0x10: text.append('r[31]=%d' % after)
+                second = word(pc + 4)
+                if second >> 26 in (1, 4, 5, 6, 7) and not (second >> 26 == 1 and second >> 16 & 0x10):
+                    # A branch behind a branch (Time Commando). The first is taken: the second one's delay slot is what stands there.
+                    text[-1] = 'if not (%s): return %d' % (test, pc + 4)
+                    S, T = ('r[%d]' % (second >> n & 31) if second >> n & 31 else '0' for n in (21, 16))
+                    text.append('if not (%s): return %d' % (condition(second, S, T), near))
+                    text.append(self.operation(word(near), near))
+                    text.append('return %d' % (pc + 8 + ((second & 0xffff) - (0x10000 if second & 0x8000 else 0)) * 4 & M))
+                    count, pc = count + 2, pc + 8
+                    break
             text.append(self.operation(word(pc + 4), pc + 4))
             count += 1
             pc += 8
@@ -355,6 +370,82 @@ def programs(exe, limit=MAX_STEPS):
 def unpack(exe, limit=MAX_STEPS):
     """The last program inside the PS-X EXE `exe`, or None: it is none that unpacks itself."""
     return (programs(exe, limit) or [None])[-1]
+
+
+def lzo1x(b, at, size):
+    """LZO1X: the at most `size` bytes that are packed in b from `at` on, and where that ends; or None."""
+    out, p = bytearray(), at
+
+    def longer(n):
+        nonlocal p
+        while not b[p]:
+            n, p = n + 255, p + 1
+        p += 1
+        return n + b[p - 1]
+    try:
+        state = 0                               # bytes copied as they are just before: 0 to 3, 4: more
+        if b[p] > 17:
+            n, p = b[p] - 17, p + 1
+            out += b[p:p + n]
+            p, state = p + n, min(n, 4)
+        while True:
+            t, p = b[p], p + 1
+            if t < 16 and not state:
+                n = t + 3 if t else longer(18)
+                out += b[p:p + n]
+                p, state = p + n, 4
+                continue
+            if t < 16:
+                back, n, state = (t >> 2) + (b[p] << 2) + (1 if state < 4 else 2049), 2 if state < 4 else 3, t & 3
+                p += 1
+            elif t < 64:
+                if t >= 32:
+                    n, back = (t & 31) + 2 if t & 31 else longer(33), 1
+                else:
+                    n, back = (t & 7) + 2 if t & 7 else longer(9), 16384 + ((t & 8) << 11)
+                w, p = b[p] | b[p + 1] << 8, p + 2
+                back, state = back + (w >> 2), w & 3
+                if t < 32 and back == 16384:
+                    return (bytes(out), p) if len(out) <= size else None
+            else:
+                back, n, state = (b[p] << 3) + (t >> 2 & 7) + 1, (t >> 5) + 1, t & 3
+                p += 1
+            if back > len(out) or len(out) + n + state > size:
+                return None
+            for _ in range(n):
+                out.append(out[-back])
+            out += b[p:p + state]
+            p += state
+    except IndexError:
+        return None
+
+
+def pieces(b, at):
+    """Data packed in pieces of 32 KiB, {bytes, bytes packed, LZO1X}, ended by 0 bytes: (the data, where that ends) or None."""
+    out = b''
+    while at + 4 <= len(b) and b[at:at + 4] != bytes(4):
+        size, n = struct.unpack_from('<2I', b.ljust(at + 8, b'\0'), at)
+        part = lzo1x(b, at + 8, size) if size <= 0x8000 else None
+        if not part or len(part[0]) != size or part[1] != at + 8 + n:
+            return None
+        out, at = out + part[0], part[1]
+    return (out, at + 4) if at + 4 <= len(b) else None
+
+
+PACKED = b'\x1aPS-X EXE'                        # the header is the first thing in a piece: 9 bytes as they are
+
+
+def packed_program(b):
+    """The PS-X EXE that Ubi Soft's loader makes of b (Rayman 2, V.I.P., Donald Duck: Quack Attack), or None: its header in one
+    list of pieces, its text in the next one."""
+    head = pieces(b, 0)
+    if not head or len(head[0]) != 2048 or head[0][:8] != b'PS-X EXE':
+        return None
+    pc, _, to, size = struct.unpack_from('<4I', head[0], 0x10)
+    text = pieces(b, head[1])
+    if not text or not 0 < size <= len(text[0]) or size & 3 or not to <= pc < to + size:
+        return None
+    return head[0] + text[0][:size]
 
 
 def main(argv=None):

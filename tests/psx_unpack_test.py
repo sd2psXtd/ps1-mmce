@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host test for tools/psx_unpack.py and the blob UEXE, with small programs made here."""
 import pathlib
+import random
 import struct
 import sys
 import tempfile
@@ -50,6 +51,101 @@ def packed(at, inside, to, key=0xffff):
     return code + [0] * (64 - len(code)) + [w ^ key for w in inside]
 
 
+def lzo(b, first=9):
+    """LZO1X, not packed well, but with every kind of match. The first `first` bytes are as they are."""
+    out, k, lit, where = bytearray([17 + first]) + b[:first], first, 0, {}
+    state = 4                                       # as in psx_unpack.lzo1x
+
+    def longer(v, most): return b'' if v <= most else bytes((v - most - 1) // 255) + bytes([(v - most - 1) % 255 + 1])
+    low, seen = None, 0                             # low: where the last match has the count of the up to 3 bytes behind it
+    while k < len(b):
+        for seen in range(seen, k):
+            where.setdefault(b[seen:seen + 3], []).append(seen)
+        best, places = (0, 0), where.get(b[k:k + 3], [])
+        for q in {*places[-3:], *places[:1]}:
+            n = 3
+            while k + n < len(b) and b[q + n] == b[k + n]:
+                n += 1
+            far = k - q > 16384
+            best = max(best, (n + 400 * far, k - q))        # rather one from far away
+        n, back = best[0] - 400 * (best[1] > 16384), best[1]
+        if n < 3:
+            lit, k = lit + 1, k + 1
+            if k < len(b):
+                continue
+            n = 0
+        if lit:                                     # the bytes before the match
+            if low is None:
+                out[0] += lit                       # no more than 238 altogether
+            elif lit < 4:
+                out[low] |= lit
+                state = lit
+            else:
+                out += bytes([lit - 3 if lit <= 18 else 0]) + longer(lit - 3, 15)
+                state = 4
+            out += b[k - lit:k]
+        lit = 0
+        if not n:
+            break
+        if n == 3 and state == 4 and 2049 <= back <= 3072:
+            out += bytes([(back - 2049 & 3) << 2, back - 2049 >> 2])
+            low = len(out) - 2
+        elif n <= 8 and back <= 2048:
+            out += bytes([(n - 1) << 5 | (back - 1 & 7) << 2, back - 1 >> 3])
+            low = len(out) - 2
+        elif back <= 16384:
+            out += bytes([32 | (n - 2 if n <= 33 else 0)]) + longer(n - 2, 31) + struct.pack('<H', back - 1 << 2)
+            low = len(out) - 2
+        else:
+            out += bytes([16 | (back - 16384 >> 14) << 3 | (n - 2 if n <= 9 else 0)]) + longer(n - 2, 7) + struct.pack('<H', (back - 16384 & 0x3fff) << 2)
+            low = len(out) - 2
+        k, state = k + n, 0
+    return bytes(out) + bytes([17, 0, 0])
+
+
+def in_pieces(b):
+    out = b''
+    for k in range(0, len(b), 0x8000):
+        p = lzo(b[k:k + 0x8000])
+        out += struct.pack('<2I', len(b[k:k + 0x8000]), len(p)) + p
+    return out + bytes(4)
+
+
+def test_pieces(d, plain):
+    chance = random.Random(3)
+    b = b''.join(chance.choice([bytes(chance.randrange(1, 900)), chance.randbytes(chance.randrange(1, 60)), b'one of those words', b'abc']) for _ in range(900))[:0xbfff]
+    for data in b, b[:0x8000], b[:300], plain:
+        p = lzo(data)
+        assert pu.lzo1x(b'..' + p + b'..', 2, len(data)) == (data, 2 + len(p))
+        assert pu.lzo1x(p, 0, len(data) - 1) is None and pu.lzo1x(p[:-1], 0, len(data)) is None
+        assert pu.pieces(in_pieces(data), 0) == (data, len(in_pieces(data))) and pu.pieces(in_pieces(data)[:-4], 0) is None
+    program = lambda k: exe(0x80030000, 0x80030000, real(0x80030000) + [k] * 9000)
+    stored = lambda e: in_pieces(e[:2048]) + in_pieces(e[2048:])
+    assert pu.packed_program(stored(program(1)) + b'more') == program(1)
+    assert pu.packed_program(stored(program(1))[:-9]) is None and pu.packed_program(stored(plain[:2048] + plain[2048:3000])) is None
+    # in an image: two in a file, the second one's first bytes over the end of a sector, and one without the CD chip
+    loader = exe(0x80010000, 0x80010000, [jr(RA), 0, 0x240a00a0, 0x01400008, 0x24090043, 0])
+    one, two, other = (stored(e) for e in (program(1), program(2), exe(0x80030000, 0x80030000, [jr(RA), 0] * 40)))
+    archive = one + b'\xee' * (-(len(one) + 12) % 2048) + two + other
+    for start in loader, exe(0x80010000, 0x80010000, [jr(RA), 0]):
+        disc = bytearray(60 * 2048)
+        disc[20 * 2048:20 * 2048 + len(start)] = start
+        disc[30 * 2048:30 * 2048 + len(archive)] = archive
+        (d / 'packed.bin').write_bytes(disc)
+        (d / 'packed.cue').write_text('FILE "packed.bin" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n')
+        md.pack(d / 'packed.cue', d / 'packed.mmcd')
+        with open(d / 'packed.mmcd', 'rb') as f:
+            blob = md.get_blob(f, 'EEXE')
+        if start != loader:
+            assert blob is None                     # nothing on the disc could start them
+            continue
+        for k, e in enumerate((program(1), program(2))):
+            _, lba, size, key = struct.unpack_from('<4I', blob, 1024 + 16 * k)
+            at = 2048 + 2048 * (lba - md.SHOWN_AT)
+            assert blob[at:at + size] == e and key == md.psx_boot.image_sum(e[0x10:0x20] + e[2048:])
+        assert blob[1024 + 32:2048] == bytes(1024 - 32)
+
+
 def main():
     inside = real(0x80020000)
     plain = exe(0x80020000, 0x80020000, inside)
@@ -84,6 +180,14 @@ def main():
     assert pu.unpack(exe(0x80010000, 0x80010000, packed(0x80010000, [jr(RA), 0] * 40, 0x80020000))) is None
     assert pu.unpack(once[:4096]) is None and pu.unpack(b'PS-X EXE') is None and pu.unpack(bytes(4096)) is None
 
+    # a branch in the delay slot of a branch: if both are taken, one instruction at the first one's target, then on at the second one's
+    for first, second, want in (0, 0, 1), (0, 1, 15), (1, 0, 12), (1, 1, 18):
+        code = [addiu(2, 0, 0), addiu(T0, 0, first), addiu(T1, 0, second - 1), bne(T0, 0, 5), i(1, T1, 1, 3)]
+        code += [addiu(2, 2, 1), bne(RA, 0, 4), 0, addiu(2, 2, 2), addiu(2, 2, 4), addiu(2, 2, 8), jr(RA), 0]
+        m = pu.Machine(exe(0x80010000, 0x80010000, code))
+        m.run(1000)
+        assert m.r[2] == want
+
     # in an image: a plain program at sector 20, packed ones at 30 and 50, one without usable addresses at 70
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
@@ -102,6 +206,7 @@ def main():
                 gen = md.read_directory(f)[0]
                 assert [p[2] for p in md.put_programs(f)] == [0, 6144, 6144, 0] and md.read_directory(f)[0] == gen
             assert md.main(['verify', str(d / 'game.mmcd')]) == 0
+        test_pieces(d, plain)
     print('psx_unpack tests passed')
 
 

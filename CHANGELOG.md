@@ -29,6 +29,17 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
   right behind the boot program and uses its CD library is not taken for a program
   of its own (Dexter's Laboratory, Test Drive Le Mans), and neither is a part that
   calls many functions of the boot program (Silent Hill).
+- Disc images: programs that the boot program unpacks and starts with the BIOS call
+  `Exec`, one after the other (SmackDown! 2, Spider, Jonah Lomu Rugby), are stored
+  in the blob `EEXE`. The console model has a controller for that, on which
+  buttons are pressed. The packed programs of Rayman 2, Rayman Rush, V.I.P. and
+  Donald Duck: Quack Attack are unpacked without the model.
+- The console model runs more boot programs far enough to find what they start
+  (Porsche Challenge, Time Commando, Asterix & Obelix Take on Caesar, The Mission):
+  root counter 1 counts on over many pictures, the BIOS's memory blocks have their
+  size in front and are used again, a picture read from the GPU is black, a branch
+  may stand behind a branch, and a late sector does not replace one that the
+  program has not fetched yet.
 - Disc images: `mmce_disc.py pack` warns if the disc looks like one with LibCrypt
   and has no `.sbi` or `.lsd` file beside it.
 - Fixed: `mmce_disc.py pack` refused CUE sheets that name a file with "..", as in
