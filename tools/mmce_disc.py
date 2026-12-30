@@ -432,10 +432,17 @@ def started_programs(f, h, found, files):
     exe = read_program(f, h, *boot)
     if any(size and read_program(f, h, lba, min(size, 4096)) != exe[:4096] for lba, size in found):
         return [], None                     # other programs on the disc: it starts those
-    console = model(f, h, files, psx_unpack.unpack(exe) or exe)
-    if not console:
-        return [], None
-    console.run()
+    exe = psx_unpack.unpack(exe) or exe
+    # A sector's interrupt between two instructions of CD_cw can stop a loader for good (NCAA March Madness 2000), on the
+    # console too: again with a drive that is a little faster, then as it was, however long an interrupt lasts.
+    for pace, inside in (psx_boot.SECTOR, 0), (psx_boot.SECTOR * 7 // 8, 0), (psx_boot.SECTOR, None):
+        console = model(f, h, files, exe)
+        if not console:
+            return [], None
+        console.pace, console.inside = pace, inside
+        console.run()
+        if console.found or not console.stuck:
+            break
     main = console.main()
     if not main:
         return [], None

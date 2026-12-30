@@ -358,8 +358,8 @@ static int poll(transfer_t *t, const sio_bus_t *bus, unsigned slot, uint8_t *sta
  * @return With the transfer open and *status set, or a client error.
  */
 static int poll_until_ready(transfer_t *t, const sio_bus_t *bus, unsigned slot,
-                            uint8_t *status) {
-    for (unsigned polls = 0; polls < MMCE_FS_POLL_LIMIT; ++polls) {
+                            uint8_t *status, unsigned limit) {
+    for (unsigned polls = 0; polls < limit; ++polls) {
         int error = poll(t, bus, slot, status);
         if (error)
             return error;
@@ -394,7 +394,8 @@ int mfs_run(const sio_bus_t *bus, unsigned slot, const mfs_request_t *request,
         if (first == STATUS_BUSY) {
             error = finish(&t);
             if (!error)
-                error = poll_until_ready(&t, bus, slot, &first);
+                error = poll_until_ready(&t, bus, slot, &first,
+                                         request->command == MFS_CLOSE_FILE ? MMCE_FS_CLOSE_POLL_LIMIT : MMCE_FS_POLL_LIMIT);
             return error ? error : receive_frame(&t, polled, first, result, handle, position);
         }
         error = receive_frame(&t, immediate, first, result, handle, position);
@@ -995,7 +996,7 @@ int mmce_fs_read_dir(const sio_bus_t *bus, unsigned slot, uint8_t handle,
     }
     error = finish(&t);
     if (!error)
-        error = poll_until_ready(&t, bus, slot, &status);
+        error = poll_until_ready(&t, bus, slot, &status, MMCE_FS_POLL_LIMIT);
     if (error)
         return error;
     *result = status;

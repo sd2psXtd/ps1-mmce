@@ -815,6 +815,29 @@ static void head_reserved(uint8_t command, uint8_t reserved) {
     add(reserved, 0x00, 1);
 }
 
+/* A large blob's checksum takes the device longer than any other command may take. */
+static void test_long_close(void) {
+    uint8_t result = 0xff;
+    reset_script();
+    head(0x02);
+    add(9, 0, 1);
+    busy();
+    next_transfer();
+    for (unsigned i = 0; i < MMCE_FS_POLL_LIMIT; ++i) {
+        poll_head();
+        busy();
+        next_transfer();
+    }
+    poll_head();
+    offset--;             /* this one is ready: status and result */
+    add(0x00, 0x00, 1);
+    add(0x00, 0x00, 1);
+    term();
+    next_transfer();
+    assert(mmce_fs_close_file(&link, 1, 9, &result) == 0 && result == 0);
+    assert(begins == MMCE_FS_POLL_LIMIT + 2 && ends == begins);
+}
+
 static void test_fast_ack(void) {
     uint8_t result;
     mmce_fs_set_fast_ack(2, 1); /* invalid slot: ignored */
@@ -1219,6 +1242,7 @@ int main(void) {
     test_abort();
     test_directory_validation();
     test_confirmed_write_count();
+    test_long_close();
     test_fast_ack();
     test_unsupported_and_busy();
     test_read_at();

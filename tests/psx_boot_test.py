@@ -319,6 +319,14 @@ def main():
         drive.steps += pb.SECTOR // 2
         drive.tick()
         assert drive.buffer[0] == 1 and drive.flag == 1
+        # an interrupt that does not end: only someone who wants to know is told
+        for inside in 0, None:
+            waits = pb.Console(loader(), lambda lba: None)
+            waits.inside, waits.depth, waits.heard = inside, 1, 1 << 30
+            try:
+                for k in range(2 * pb.STUCK): waits.steps = waits.vblank; waits.interrupts = lambda bits: None; waits.tick()
+            except pb.Stop: assert inside == 0
+            assert waits.stuck == (inside == 0)
         # a loader that never finds what it wants
         rexe, uexe, _ = blobs(d, {'BOOT.EXE': (22, loader()), 'GAME.DAT': (DATA, packed)})
         assert not rexe and uexe is None

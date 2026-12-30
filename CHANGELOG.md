@@ -10,6 +10,9 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
 - Disc images (experimental): `mmce_fs_set_disc_overlay()` and command `19`
   SET_DISC_OVERLAY, which serves sectors of the mounted disc from a blob of the
   image.
+- `mmce_fs_close_file()` waits longer (`MMCE_FS_CLOSE_POLL_LIMIT`): closing a written
+  blob of a disc image makes the device compute the checksum of all of it, and with
+  some 10 MB that took longer than the limit.
 - Disc images (experimental): playlists (`.m3u`) for OPEN_DISC, and
   `mmce_fs_change_disc()` with command `1B` CHANGE_DISC, for games on several
   discs.
@@ -36,6 +39,9 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
   in the blob `EEXE`. The console model has a controller for that, on which
   buttons are pressed. The packed programs of Rayman 2, Rayman Rush, V.I.P. and
   Donald Duck: Quack Attack are unpacked without the model.
+- The console model notices an interrupt that never ends (a callback that asks the
+  drive again, NCAA March Madness 2000) and starts the program once more with other
+  sector times.
 - The console model runs more boot programs far enough to find what they start
   (Porsche Challenge, Time Commando, Asterix & Obelix Take on Caesar, The Mission):
   root counter 1 counts on over many pictures, the BIOS's memory blocks have their

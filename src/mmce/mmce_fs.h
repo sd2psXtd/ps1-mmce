@@ -22,7 +22,8 @@
  *
  * Staged commands: the device never touches the SD card inside a transfer.
  * It answers BUSY and the client polls (FS_POLL) until the result is ready.
- * These functions run that loop, bounded by #MMCE_FS_POLL_LIMIT polls.
+ * These functions run that loop, bounded by #MMCE_FS_POLL_LIMIT polls
+ * (closing a file: #MMCE_FS_CLOSE_POLL_LIMIT).
  *
  * Optional parts of protocol 1.0: READ_AT (mmce_fs_read_at()) and the fast
  * ACK request (mmce_fs_set_fast_ack()). A device without READ_AT rejects it
@@ -105,6 +106,10 @@ enum {
     MMCE_FS_POLL_DELAY_US = 100,
     /** Polls before a staged command is given up (about 200 ms). */
     MMCE_FS_POLL_LIMIT = 2000,
+    /** The same for CLOSE_FILE: a written blob of a disc image is only
+     *  complete with its checksum, which the device computes over all of it
+     *  now (some MB per second). */
+    MMCE_FS_CLOSE_POLL_LIMIT = 256000,
 };
 
 /** @brief GET_CAPABILITIES reply. */

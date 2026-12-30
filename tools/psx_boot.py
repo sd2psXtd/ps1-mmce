@@ -22,6 +22,7 @@ AFTER = 40_000_000              # instructions a program found may run on to sho
 START = 3_000_000               # and a big one, which is no loader, to come to InitHeap
 LIMIT = 400_000_000
 LEANS = 16                      # so many functions of the loader called: no accident
+STUCK = 120                     # frames in one interrupt: it does not end any more
 QUIET = 1500                    # frames without a word from the CD drive: the loader waits for a button, or for good
 FIRST = 200_000_000             # instructions until the loader hands a program to Exec
 RUNS = 200_000_000, 600_000_000 # and those that program gets to come to its end by itself
@@ -80,6 +81,9 @@ class Console(psx_unpack.Machine):
         self.pads, self.pad_ack = 0, 1
         self.heap, self.seed = [], 0        # [address, bytes, free] of each block, one behind the other
         self.handles, self.depth, self.chain, self.saved = {}, 0, False, []
+        self.pace = SECTOR
+        self.inside = None          # frames in the interrupt that is being handled, if someone wants to know when one does not end
+        self.stuck = False          # that was the case
         self.heard = 0              # the last frame with a word from the CD drive
         self.own, self.size = struct.unpack_from('<2I', exe, 0x18)       # where the loader itself is
         self.own &= RAM - 1
@@ -352,7 +356,7 @@ class Console(psx_unpack.Machine):
             self.flag &= ~v & 7
             if v & 0x40: self.params = []
             # A sector that is late does not take the place of the last one before the program has fetched that (The Mission).
-            if self.reading is not None: self.reading = max(self.reading, self.steps + SECTOR // 2)
+            if self.reading is not None: self.reading = max(self.reading, self.steps + self.pace // 2)
             self.plan()
 
     def reply(self, after, kind, data):
@@ -369,7 +373,7 @@ class Console(psx_unpack.Machine):
         elif c in (3, 6, 0x1b):
             if self.target is not None: self.at, self.target = self.target, None
             self.stat = 0x82 if c == 3 else 0x22
-            self.reading = None if c == 3 else self.steps + ANSWER + SECTOR
+            self.reading = None if c == 3 else self.steps + ANSWER + self.pace
         elif c in (8, 9, 10, 0x1c):
             one = [self.stat]
             self.reading, self.stat, two = None, 0 if c == 8 else 2, True
@@ -435,6 +439,11 @@ class Console(psx_unpack.Machine):
             self.vblank = self.steps + FRAME
             self.frame += 1
             if self.frame - self.heard > QUIET: raise Stop('waits')
+            if self.inside is not None:
+                self.inside = self.inside + 1 if self.depth else 0
+                if self.inside > STUCK:
+                    self.stuck = True
+                    raise Stop('an interrupt that does not end')
             self.put_swap()
             if self.plugged and self.pads and self.pad_buffer:
                 at, size = self.pad_buffer
@@ -448,7 +457,7 @@ class Console(psx_unpack.Machine):
                 if self.steps >= self.queue[0][0]: self.say(*self.queue.pop(0)[1:])
             elif self.reading is not None and self.steps >= self.reading:
                 raw = self.sector(self.at) if self.at < self.leadout else None
-                self.reading = self.steps + SECTOR
+                self.reading = self.steps + self.pace
                 if raw is None:
                     self.reading, self.stat = None, 2
                     self.say(5, [3, 4])
