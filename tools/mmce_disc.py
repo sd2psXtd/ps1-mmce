@@ -590,6 +590,17 @@ def put_programs(f):
     h = read_header(f)
     found = find_programs(f, h)
     files = list_files(f, h)
+    # A BPE loader embeds its short EXE header at the next sector. That
+    # sector is compressed data, not a second file of the advertised size.
+    # Only drop it once the entire inner program has been validated.
+    nested = {}
+    locations = {at for at, _ in found}
+    for at, size in found:
+        if size and at + 1 in locations:
+            inner = psx_unpack.bpe_program(read_program(f, h, at, size))
+            if inner:
+                nested[at] = inner
+    found = [(at, size) for at, size in found if at - 1 not in nested]
     listed = found + restarted_program(f, h, found, files)
     data = struct.pack('<I', len(listed)) + b''.join(struct.pack('<II', *p) for p in listed)
     started, program = started_programs(f, h, found, files)
@@ -598,7 +609,9 @@ def put_programs(f):
         started, program = [], None         # the loader has more than one, and gets them all
     elif started or program:
         handed = {}
-    unpacked = unpacked_programs(f, h, found, {files[boot_path(f, files)][0]: program} if program else {})
+    if program:
+        nested[files[boot_path(f, files)][0]] = program
+    unpacked = unpacked_programs(f, h, found, nested)
     shown = exec_programs(f, h, handed)
     inside = {lba: size for lba, _, size, _ in
               struct.iter_unpack('<IIII', unpacked[4:4 + 16 * struct.unpack_from('<I', unpacked)[0]])}

@@ -146,7 +146,41 @@ def test_pieces(d, plain):
         assert blob[1024 + 32:2048] == bytes(1024 - 32)
 
 
+def test_bpe():
+    # A wrapper with its own CD library and a reduced header. The first
+    # block is literal, the second expands symbol 0 into two copies of 1.
+    to = 0x80010000
+    plain = exe(to, to, real(to))[:4096] + bytes([1]) * 2048
+    raw = struct.pack('<I', 2048) + b'\xff\x80\xfe' + plain[2048:4096] + b'\0'
+    pair = struct.pack('<I', 2048) + b'\x00\x01\x01\xff\x81\xfd' + bytes(1024)
+    pair += bytes(-len(pair) % 4)
+    def wrap(packed):
+        body = plain[:512] + struct.pack('<I', 4096) + b'BPE\x1a' + packed
+        body = body.ljust(6144, b'\0') + struct.pack('<4I', *range(0x1f801800, 0x1f801804))
+        return exe(0x80101800, 0x80100000, struct.unpack('<%dI' % (len(body) // 4), body))
+
+    outer = wrap(raw + pair + bytes(4))
+    assert pu.cd_words(outer) and pu.unpack(outer) == plain
+    assert pu.bpe_program(outer[:-1]) is None
+    assert pu.bpe_program(wrap(raw + bytes(4))) is None
+    assert pu.bpe_program(wrap(raw + pair + struct.pack('<I', 1))) is None
+    assert pu.bpe_program(wrap(raw + struct.pack('<I', 2048) + b'\x01\x01\x01\x00\x00\xff\x82\xfc')) is None
+    assert pu.bpe_program(wrap(raw + struct.pack('<I', 2049))) is None
+    # The sector after the loader looks like a standalone EXE. PEXE must
+    # list only the outer file, with the restored program under that same LBA.
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / 'test.bin').write_bytes(bytes(20 * 2048) + outer + bytes(10 * 2048))
+        (d / 'test.cue').write_text('FILE "test.bin" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n')
+        md.pack(d / 'test.cue', d / 'test.mmcd')
+        with (d / 'test.mmcd').open('r+b') as f:
+            assert md.get_blob(f, 'PEXE') == struct.pack('<3I', 1, 20, len(outer))
+            assert md.get_blob(f, 'UEXE')[2048:] == plain
+            assert md.put_programs(f) == [(20, len(outer), len(plain))]
+
+
 def main():
+    test_bpe()
     inside = real(0x80020000)
     plain = exe(0x80020000, 0x80020000, inside)
     assert pu.cd_words(plain) and pu.unpack(plain) is None

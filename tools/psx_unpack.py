@@ -345,8 +345,74 @@ def program(stage):
     return bytes(head) + now[lo:hi]
 
 
+def bpe_program(exe):
+    """The Legend of Dragoon: a 512-byte EXE header followed by byte-pair encoded text.
+    The outer program talks to the drive itself, so recognise it before the cd_words shortcut."""
+    if exe[:8] != b'PS-X EXE' or exe[0x800:0x808] != b'PS-X EXE' or exe[0xa04:0xa08] != b'BPE\x1a':
+        return None
+    entry, _, base, length = struct.unpack_from('<4I', exe, 0x10)
+    pc, _, to, size = struct.unpack_from('<4I', exe, 0x810)
+    if not (base <= entry < base + length and length <= len(exe) - 0x800 and
+            0x80010000 <= to <= pc < to + size <= base < 0x80200000 and
+            not (pc | to | size) & 3 and size == struct.unpack_from('<I', exe, 0xa00)[0]):
+        return None
+    data = exe[0x800:0x800 + length]
+    out, pos = bytearray(), 0x208
+    try:
+        while True:
+            n, = struct.unpack_from('<I', data, pos)
+            pos += 4
+            if not n:
+                break
+            if n > min(2048, size - len(out)):
+                return None
+            # A high control byte skips literal symbols, then defines one pair
+            # unless the skip finished the table. Otherwise it gives a run length minus one.
+            left, right, i = list(range(256)), [0] * 256, 0
+            while i < 256:
+                count = data[pos] + 1
+                pos += 1
+                if count > 128:
+                    i += count - 128
+                    count = int(i < 256)
+                if i + count > 256:
+                    return None
+                for _ in range(count):
+                    left[i] = data[pos]
+                    pos += 1
+                    if left[i] != i:
+                        right[i] = data[pos]
+                        pos += 1
+                    i += 1
+            end, stack = len(out) + n, []
+            while len(out) < end:
+                if stack:
+                    symbol = stack.pop()
+                else:
+                    symbol = data[pos]
+                    pos += 1
+                while left[symbol] != symbol:
+                    if len(stack) >= 256:       # cyclic dictionary
+                        return None
+                    stack.append(right[symbol])
+                    symbol = left[symbol]
+                out.append(symbol)
+            if stack:
+                return None
+            pos = (pos + 3) & ~3
+    except (IndexError, struct.error):
+        return None
+    if len(out) != size:
+        return None
+    inner = data[:512] + bytes(1536) + out
+    return inner if cd_words(inner) else None
+
+
 def programs(exe, limit=MAX_STEPS):
     """The programs inside the PS-X EXE `exe`, in the order they run."""
+    inner = bpe_program(exe)
+    if inner:
+        return [inner]
     if cd_words(exe):
         return []
     try:

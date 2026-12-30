@@ -197,6 +197,11 @@ the short program on a model of the CPU (`tools/psx_unpack.py`) and keeps the
 real one, with the memory it occupies and its entry in the header. The disc
 itself stays as it is, and `LBA` is that of the packed program in `PEXE`.
 
+For a BPE wrapper (The Legend of Dragoon), the host instead restores the embedded
+512-byte header to a full sector and decodes each word-aligned byte-pair block.
+The inner header at the next sector is not a second file in `PEXE`. Run
+`mmce_disc.py programs GAME.mmcd` to refresh existing images.
+
 On some discs the boot program is only a loader: it reads the real program from
 an archive file, unpacks it perhaps, and jumps to it (Rollcage, NBA Live 96, ATV
 Quad Power Racing). If the disc has no other PS-X EXE and the boot program has

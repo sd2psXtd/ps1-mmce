@@ -5,6 +5,8 @@ the public interface is the headers in `src/` and the wire protocols in `doc/`.
 
 ## 1.1.0 (unreleased)
 
+- The image tool unpacks BPE boot programs (The Legend of Dragoon) into `UEXE` and omits the embedded header from `PEXE`.
+
 - Disc images (experimental): `mmce_fs_set_disc_overlay()` and command `19`
   SET_DISC_OVERLAY, which serves sectors of the mounted disc from a blob of the
   image.
